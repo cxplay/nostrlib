@@ -9,16 +9,17 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/keyer"
 	"fiatjaf.com/nostr/nip19"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestPacketRoundTrip(t *testing.T) {
 	sk := nostr.MustSecretKeyFromHex("0000000000000000000000000000000000000000000000000000000000000003")
-	signer := NewSecretKeySigner(sk)
+	signer := keyer.NewPlainKeySigner(sk)
 	pk := sk.Public()
 
-	name, err := dnsmessage.NewName("_nostr." + nip19.EncodeNpub(pk) + ".")
+	name, err := dnsmessage.NewName("_write." + nip19.EncodeNpub(pk) + ".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +61,7 @@ func TestPacketRoundTrip(t *testing.T) {
 
 func TestRelayClient(t *testing.T) {
 	sk := nostr.MustSecretKeyFromHex("0000000000000000000000000000000000000000000000000000000000000004")
-	signer := NewSecretKeySigner(sk)
+	signer := keyer.NewPlainKeySigner(sk)
 	pk := sk.Public()
 
 	packet, err := Build(context.Background(), signer, nil, 42)

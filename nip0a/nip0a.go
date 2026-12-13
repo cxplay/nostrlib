@@ -1,11 +1,3 @@
-// Package nip0a publishes and resolves Nostr write-relay lists in pakrr DNS
-// records.
-//
-// The canonical record name is "_nostr" below the npub TLD, matching the
-// pkarr-based Nostr discovery convention. Each TXT record contains one relay
-// URL; a bare URL means the relay is a write relay. For forward compatibility,
-// values may also be prefixed with "write " (or "write=") and "read " (or
-// "read=") markers.
 package nip0a
 
 import (
@@ -26,28 +18,11 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-const (
-	// RelayRecordName is the canonical DNS record name for the relay list.
-	RelayRecordName = "_nostr"
-	// DefaultTTL is used for published TXT records.
-	DefaultTTL = 300
-)
-
 // DefaultRelayURLs are pakrr HTTP relays used when no custom relays are given.
 var DefaultRelayURLs = []string{"https://pakrr.fiatjaf.com", "https://pakrr.njump.me"}
 
 // ErrNotFound means no pakrr packet was found.
 var ErrNotFound = errors.New("nip0a: relay list not found")
-
-// Signer is the raw BIP340 signer required to sign pakrr packets. A Nostr
-// event signer cannot be used directly because pakrr signs its own byte
-// strings rather than Nostr events.
-type Signer = pakrr.Signer
-
-// NewSigner returns an in-memory signer for a secret key.
-func NewSigner(sk nostr.SecretKey) Signer {
-	return pakrr.NewSecretKeySigner(sk)
-}
 
 // Backend stores and retrieves pakrr packets. DHT and HTTP relay backends are
 // provided, and tests or applications can use their own.
@@ -90,7 +65,7 @@ func NewClient(cfg Config) (*Client, error) {
 		cfg.Timeout = 10 * time.Second
 	}
 	if cfg.TTL == 0 {
-		cfg.TTL = DefaultTTL
+		cfg.TTL = 43200 // 12 hours
 	}
 
 	backends := cfg.Backends
@@ -158,7 +133,7 @@ func ResolveWriteRelays(ctx context.Context, pubkey nostr.PubKey) ([]string, err
 
 // PublishWriteRelays stores relays as the write-relay list of signer's public
 // key using a default client.
-func PublishWriteRelays(ctx context.Context, signer Signer, relays []string) error {
+func PublishWriteRelays(ctx context.Context, signer nostr.Signer, relays []string) error {
 	c, err := getDefaultClient()
 	if err != nil {
 		return err
@@ -190,7 +165,7 @@ func (c *Client) ResolveWriteRelays(ctx context.Context, pubkey nostr.PubKey) ([
 
 // PublishWriteRelays merges relays into the existing packet for signer's key
 // and publishes the result. Other DNS records already in the packet are kept.
-func (c *Client) PublishWriteRelays(ctx context.Context, signer Signer, relays []string) error {
+func (c *Client) PublishWriteRelays(ctx context.Context, signer nostr.Signer, relays []string) error {
 	if signer == nil {
 		return fmt.Errorf("nip0a: nil signer")
 	}
@@ -428,7 +403,7 @@ func (c *Client) publishPacket(ctx context.Context, packet *pakrr.Packet) (int, 
 }
 
 func canonicalName(pubkey nostr.PubKey) (dnsmessage.Name, string, error) {
-	full := RelayRecordName + "." + nip19.EncodeNpub(pubkey) + "."
+	full := "_write." + nip19.EncodeNpub(pubkey) + "."
 	name, err := dnsmessage.NewName(full)
 	if err != nil {
 		return dnsmessage.Name{}, "", err
@@ -450,7 +425,7 @@ func writeRelays(packet *pakrr.Packet) ([]string, error) {
 	var relays []string
 	for _, rr := range resources {
 		name := strings.TrimSuffix(strings.ToLower(rr.Header.Name.String()), ".")
-		if name != canonical && name != RelayRecordName {
+		if name != canonical && name != "_write" {
 			continue
 		}
 		txt, ok := rr.Body.(*dnsmessage.TXTResource)
@@ -528,7 +503,7 @@ func mergedResources(existing *pakrr.Packet, pubkey nostr.PubKey, relays []strin
 		}
 		for _, rr := range old {
 			oldName := strings.TrimSuffix(strings.ToLower(rr.Header.Name.String()), ".")
-			if oldName == canonical || oldName == RelayRecordName {
+			if oldName == canonical || oldName == "_write" {
 				continue
 			}
 			resources = append(resources, rr)

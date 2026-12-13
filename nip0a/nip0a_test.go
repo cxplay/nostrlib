@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/keyer"
 	"fiatjaf.com/nostr/nip0a/pakrr"
 	"fiatjaf.com/nostr/nip19"
 	"golang.org/x/net/dns/dnsmessage"
@@ -36,7 +37,7 @@ func (f *fakeBackend) Publish(_ context.Context, packet *pakrr.Packet) (int, err
 
 func TestPublishAndResolveRelays(t *testing.T) {
 	sk := nostr.MustSecretKeyFromHex("0000000000000000000000000000000000000000000000000000000000000009")
-	signer := pakrr.NewSecretKeySigner(sk)
+	signer := keyer.NewPlainKeySigner(sk)
 	backend := &fakeBackend{}
 	client, err := NewClient(Config{Backends: []Backend{backend}, TTL: 60})
 	if err != nil {
@@ -74,7 +75,7 @@ func TestPublishAndResolveRelays(t *testing.T) {
 
 func TestPublishMergesOtherRecords(t *testing.T) {
 	sk := nostr.MustSecretKeyFromHex("000000000000000000000000000000000000000000000000000000000000000a")
-	signer := pakrr.NewSecretKeySigner(sk)
+	signer := keyer.NewPlainKeySigner(sk)
 	pk := sk.Public()
 
 	otherName, _ := dnsmessage.NewName("_other." + nip19.EncodeNpub(pk) + ".")

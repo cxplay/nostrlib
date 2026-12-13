@@ -50,7 +50,8 @@ type Node struct {
 	Known bool
 }
 
-// MutableItem is a BEP44 mutable item.
+// MutableItem is a BEP44 mutable item whose signature is the Nostr event
+// signature described by the pakrr spec.
 type MutableItem struct {
 	Target bep44.Target
 	Key    [32]byte
