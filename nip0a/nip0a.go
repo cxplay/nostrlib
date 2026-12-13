@@ -544,7 +544,7 @@ func minDuration(a, b time.Duration) time.Duration {
 }
 
 type dhtBackend struct {
-	client *dht.Client
+	client *dht.Node
 }
 
 func (b *dhtBackend) Close() error { return b.client.Close() }

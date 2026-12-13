@@ -126,3 +126,112 @@ func TestRelayNotFound(t *testing.T) {
 		t.Fatalf("Get() error = %v, want ErrNotFound", err)
 	}
 }
+
+func TestRelayInvalidSignedPacket(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(InvalidSignedPacketSeqHeader, "42")
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Get(context.Background(), nostr.ZeroPK)
+	invalid, ok := err.(*InvalidSignedPacketError)
+	if !ok {
+		t.Fatalf("Get() error = %v, want *InvalidSignedPacketError", err)
+	}
+	if invalid.Seq != 42 {
+		t.Fatalf("seq = %d, want 42", invalid.Seq)
+	}
+
+	// A client that already knows a packet at least this new should see a plain
+	// not-found instead of a permanent invalid-packet error.
+	if _, err := client.GetAfter(context.Background(), nostr.ZeroPK, 42); err != ErrNotFound {
+		t.Fatalf("GetAfter(42) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRelayGetOptions(t *testing.T) {
+	sk := nostr.MustSecretKeyFromHex("0000000000000000000000000000000000000000000000000000000000000005")
+	signer := keyer.NewPlainKeySigner(sk)
+	pk := sk.Public()
+	packet, err := Build(context.Background(), signer, nil, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	memento := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	var gotPolicy, gotIfModifiedSince string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPolicy = r.URL.Query().Get("policy")
+		gotIfModifiedSince = r.Header.Get("If-Modified-Since")
+		w.Header().Set(MementoDatetimeHeader, memento.Format(http.TimeFormat))
+		w.Write(packet.RelayPayload())
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newerThan := packet.Timestamp - 1
+	cached, err := client.GetWithOptions(context.Background(), pk, GetOptions{
+		Policy:    NetworkOnly,
+		NewerThan: &newerThan,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.Packet.Hash() != packet.Hash() {
+		t.Fatal("GET returned a different packet")
+	}
+	if gotPolicy != "NetworkOnly" {
+		t.Fatalf("policy = %q, want NetworkOnly", gotPolicy)
+	}
+	if gotIfModifiedSince != formatHTTPDateSaturating(newerThan) {
+		t.Fatalf("If-Modified-Since = %q", gotIfModifiedSince)
+	}
+	if delta := cached.LastSeen.Sub(memento); delta < -time.Second || delta > time.Second {
+		t.Fatalf("last seen = %s, want %s", cached.LastSeen, memento)
+	}
+}
+
+func TestRelayGetNewerThanFiltersResponse(t *testing.T) {
+	sk := nostr.MustSecretKeyFromHex("0000000000000000000000000000000000000000000000000000000000000006")
+	signer := keyer.NewPlainKeySigner(sk)
+	packet, err := Build(context.Background(), signer, nil, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(packet.RelayPayload())
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetAfter(context.Background(), sk.Public(), 42); err != ErrNotFound {
+		t.Fatalf("GetAfter(42) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRelayNotModified(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Get(context.Background(), nostr.ZeroPK); err != ErrNotFound {
+		t.Fatalf("Get() error = %v, want ErrNotFound", err)
+	}
+}

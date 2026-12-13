@@ -106,12 +106,56 @@ func TestGetAndPut(t *testing.T) {
 	}
 }
 
+func TestPutUsesCachedLookup(t *testing.T) {
+	server, addr := newFakeNode(t)
+	defer server.Close()
+
+	c, err := New(Config{Bootstrap: []string{addr}, QueryTimeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	sk := nostr.MustSecretKeyFromHex("0000000000000000000000000000000000000000000000000000000000000008")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for seq := int64(1); seq <= 2; seq++ {
+		value := []byte("hello")
+		pk := sk.Public()
+		sig, err := bep44.Sign(sk, seq, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := &MutableItem{
+			Target: bep44.TargetFromKey(pk[:], nil),
+			Key:    pk,
+			Value:  value,
+			Seq:    seq,
+			Sig:    sig,
+		}
+		if _, err := c.PutMutable(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gets, puts := server.counts()
+	if gets != 1 {
+		t.Fatalf("get queries = %d, want 1 (second put should use the lookup cache)", gets)
+	}
+	if puts != 2 {
+		t.Fatalf("put queries = %d, want 2", puts)
+	}
+}
+
 type fakeNode struct {
 	conn *net.UDPConn
 	id   [20]byte
 
 	mu     sync.Mutex
 	stored *MutableItem
+	gets   int
+	puts   int
 }
 
 func newFakeNode(t *testing.T) (*fakeNode, string) {
@@ -140,6 +184,12 @@ func (f *fakeNode) item() *MutableItem {
 	return f.stored
 }
 
+func (f *fakeNode) counts() (gets, puts int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gets, f.puts
+}
+
 func (f *fakeNode) loop() {
 	buf := make([]byte, 64*1024)
 	for {
@@ -158,6 +208,7 @@ func (f *fakeNode) loop() {
 		switch msg.Q {
 		case "get":
 			f.mu.Lock()
+			f.gets++
 			item := f.stored
 			f.mu.Unlock()
 			if item != nil {
@@ -183,7 +234,10 @@ func (f *fakeNode) loop() {
 			if !item.Verify() {
 				continue
 			}
-			f.setItem(&item)
+			f.mu.Lock()
+			f.puts++
+			f.stored = &item
+			f.mu.Unlock()
 		default:
 			continue
 		}

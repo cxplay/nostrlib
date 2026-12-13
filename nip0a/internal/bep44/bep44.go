@@ -1,4 +1,4 @@
-// Package bep44 implements the parts of BEP44 that masterline and pakrr need:
+// Package bep44 implements the parts of BEP44 that nostrline and pakrr need:
 // the sha1 target of a mutable item and the NIP-01 Nostr event used as the
 // signing envelope for its value.
 package bep44

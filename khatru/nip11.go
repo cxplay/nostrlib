@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 func (rl *Relay) HandleNIP11(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +51,12 @@ func resolveRelativeURL(ref, baseURL string) string {
 	b, err := url.Parse(baseURL)
 	if err != nil {
 		return ref
+	}
+	// Treat the base URL as a directory. Without this, a service URL with a
+	// path such as https://example.com/relay resolves "icon.png" to
+	// https://example.com/icon.png instead of https://example.com/relay/icon.png.
+	if !strings.HasSuffix(b.Path, "/") {
+		b.Path += "/"
 	}
 	return b.ResolveReference(u).String()
 }
