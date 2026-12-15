@@ -70,31 +70,28 @@ func (sys *System) FetchNutZapInfo(ctx context.Context, pubkey nostr.PubKey) Nut
 		return v
 	}
 
-	for evt := range sys.Store.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{10019}, Authors: []nostr.PubKey{pubkey}}, 1) {
+	if evt, ok := sys.queryLocalReplaceable(10019, pubkey); ok {
 		// ok, we found something locally
-		nzi, err := ParseNutZapInfo(evt)
-		if err != nil {
-			break
-		}
+		if nzi, err := ParseNutZapInfo(evt); err == nil {
+			// but if we haven't tried fetching from the network recently we should do it
+			lastFetchKey := makeLastFetchKey(10019, pubkey)
+			lastFetchData, _ := sys.KVStore.Get(lastFetchKey)
+			if lastFetchData == nil || nostr.Now()-decodeTimestamp(lastFetchData) > 7*24*60*60 {
+				newNZI := sys.tryFetchNutZapInfoFromNetwork(ctx, pubkey)
+				if newNZI != nil && newNZI.Event.CreatedAt > nzi.Event.CreatedAt {
+					nzi = *newNZI
+				}
 
-		// but if we haven't tried fetching from the network recently we should do it
-		lastFetchKey := makeLastFetchKey(10019, pubkey)
-		lastFetchData, _ := sys.KVStore.Get(lastFetchKey)
-		if lastFetchData == nil || nostr.Now()-decodeTimestamp(lastFetchData) > 7*24*60*60 {
-			newNZI := sys.tryFetchNutZapInfoFromNetwork(ctx, pubkey)
-			if newNZI != nil && newNZI.Event.CreatedAt > nzi.Event.CreatedAt {
-				nzi = *newNZI
+				// even if we didn't find anything register this because we tried
+				// (and we still have the previous event in our local store)
+				sys.KVStore.Set(lastFetchKey, encodeTimestamp(nostr.Now()))
 			}
 
-			// even if we didn't find anything register this because we tried
-			// (and we still have the previous event in our local store)
-			sys.KVStore.Set(lastFetchKey, encodeTimestamp(nostr.Now()))
+			// and finally save this to cache
+			sys.NutZapInfoCache.SetWithTTL(pubkey, nzi, time.Hour*6)
+
+			return nzi
 		}
-
-		// and finally save this to cache
-		sys.NutZapInfoCache.SetWithTTL(pubkey, nzi, time.Hour*6)
-
-		return nzi
 	}
 
 	var nzi NutZapInfo

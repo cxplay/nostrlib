@@ -55,10 +55,7 @@ func fetchGenericList[V comparable, I TagItemWithValue[V]](
 
 	v := GenericList[V, I]{PubKey: pubkey}
 
-	for evt := range sys.Store.QueryEvents(nostr.Filter{
-		Kinds:   []nostr.Kind{actualKind},
-		Authors: []nostr.PubKey{pubkey},
-	}, 1) {
+	if evt, ok := sys.queryLocalReplaceable(actualKind, pubkey); ok {
 		items := parseItemsFromEventTags(evt, parseTag)
 		v.Event = &evt
 		v.Items = items

@@ -67,3 +67,13 @@ func GetMainContent(event nostr.Event) string {
 		return event.Content
 	}
 }
+
+// queryLocalReplaceable returns the latest locally stored event of the given kind by the given author.
+// it stops iterating before returning so the store can release whatever it holds during the query
+// (an lmdb read transaction, for example) before the caller goes do network calls or writes.
+func (sys *System) queryLocalReplaceable(kind nostr.Kind, pubkey nostr.PubKey) (nostr.Event, bool) {
+	for evt := range sys.Store.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{kind}, Authors: []nostr.PubKey{pubkey}}, 1) {
+		return evt, true
+	}
+	return nostr.Event{}, false
+}
