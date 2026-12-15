@@ -11,16 +11,13 @@ import (
 	"time"
 )
 
-// DefaultBootstrap holds the nostrline/pakrr bootstrap nodes. The public
-// BitTorrent routers are only useful for discovering the overlay's nodes;
-// standard DHT nodes will not store pakrr packets.
+// DefaultBootstrap holds the nostrline bootstrap nodes, the same ones used by
+// the Rust implementation. nostrline is a separate network from BitTorrent
+// Mainline: Mainline nodes verify items with ed25519 and reject every pakrr
+// packet, so they must never be used for bootstrapping.
 var DefaultBootstrap = []string{
-	"relay.pkarr.org:6881",
-	"njump.me:6881",
+	"direct.njump.me:6881",
 	"cantillon.fiatjaf.com:6881",
-	"router.bittorrent.com:6881",
-	"dht.transmissionbt.com:6881",
-	"dht.libtorrent.org:25401",
 }
 
 // Config configures a Node.
@@ -32,7 +29,8 @@ type Config struct {
 	BindIP net.IP
 	// Port is the local UDP port. Zero picks an ephemeral port.
 	Port int
-	// QueryTimeout is the timeout for each individual peer query.
+	// QueryTimeout is a fixed timeout for each individual peer query. Zero
+	// derives it from observed round-trip times, between 500ms and 5s.
 	QueryTimeout time.Duration
 	// ID is the local node ID. Zero generates one, preferably from PublicIP.
 	ID [20]byte
@@ -59,6 +57,7 @@ type Node struct {
 	conn         *net.UDPConn
 	id           [idSize]byte
 	queryTimeout time.Duration
+	rtt          *rttEstimator
 	bootstrap    []*net.UDPAddr
 	serve        bool
 	validate     func(*MutableItem) error
@@ -83,7 +82,7 @@ type Node struct {
 
 	publicAddress *net.UDPAddr
 	firewalled    bool
-	addressVotes  map[[4]byte]int
+	addressVotes  map[[6]byte]int
 }
 
 type pendingQuery struct {
@@ -95,6 +94,9 @@ type queryResult struct {
 	reply    map[string]any
 	err      error
 	readOnly bool
+	// seenAs is the responder's view of our address, from the top-level
+	// BEP42 "ip" field.
+	seenAs []byte
 }
 
 // ErrorResponse is a BEP5 error reply from a peer.
@@ -111,9 +113,6 @@ func (e *ErrorResponse) Error() string {
 func New(cfg Config) (*Node, error) {
 	if cfg.Bootstrap == nil {
 		cfg.Bootstrap = DefaultBootstrap
-	}
-	if cfg.QueryTimeout <= 0 {
-		cfg.QueryTimeout = 2 * time.Second
 	}
 	if cfg.Log == nil {
 		cfg.Log = func(string, ...any) {}
@@ -135,6 +134,7 @@ func New(cfg Config) (*Node, error) {
 	c := &Node{
 		conn:             conn,
 		queryTimeout:     cfg.QueryTimeout,
+		rtt:              newRTTEstimator(),
 		serve:            cfg.Serve,
 		validate:         cfg.Validate,
 		filter:           cfg.Filter,
@@ -145,7 +145,7 @@ func New(cfg Config) (*Node, error) {
 		querySem:         make(chan struct{}, 256),
 		requesterPingSem: make(chan struct{}, 64),
 		firewalled:       true,
-		addressVotes:     make(map[[4]byte]int, 8),
+		addressVotes:     make(map[[6]byte]int, 8),
 	}
 	c.id = cfg.ID
 	if c.id == ([idSize]byte{}) {
@@ -268,7 +268,7 @@ func (c *Node) readLoop() {
 			if p == nil || src.String() != p.addr {
 				continue
 			}
-			res := queryResult{reply: msg.R, readOnly: msg.ReadOnly}
+			res := queryResult{reply: msg.R, readOnly: msg.ReadOnly, seenAs: msg.IP}
 			if msg.Y == "e" {
 				res.err = parseError(msg.E)
 			}
@@ -305,6 +305,18 @@ func (c *Node) nextTransactionID() (string, error) {
 	}
 }
 
+// maxAttempts is how many times a request is sent before giving up on it.
+const maxAttempts = 3
+
+func (c *Node) requestTimeout() time.Duration {
+	if c.queryTimeout > 0 {
+		return c.queryTimeout
+	}
+	return c.rtt.timeout()
+}
+
+// query sends one KRPC request and waits for its reply, bounded by ctx and the
+// request timeout.
 func (c *Node) query(ctx context.Context, addr *net.UDPAddr, method string, args map[string]any) (map[string]any, error) {
 	tid, err := c.nextTransactionID()
 	if err != nil {
@@ -323,6 +335,11 @@ func (c *Node) query(ctx context.Context, addr *net.UDPAddr, method string, args
 		"y": []byte("q"),
 		"q": []byte(method),
 		"a": args,
+	}
+	if !c.serve {
+		// Tell peers that we will not answer queries so they do not try to
+		// add us to their routing tables, as nostrline does in client mode.
+		msg["ro"] = int64(1)
 	}
 	encoded, err := encodeBencode(msg)
 	if err != nil {
@@ -343,8 +360,15 @@ func (c *Node) query(ctx context.Context, addr *net.UDPAddr, method string, args
 		c.mu.Unlock()
 	}()
 
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
+	// Each attempt waits one request timeout. Public nodes drop a noticeable
+	// share of requests, and on a small network a single lost datagram can
+	// otherwise fail a whole lookup, so the request is sent up to
+	// maxAttempts times. A late reply to an earlier attempt still matches.
+	rto := c.requestTimeout()
+	timer := time.NewTimer(rto)
+	defer timer.Stop()
+	sentAt := time.Now()
+	attempts := 1
 	if _, err := c.conn.WriteToUDP(encoded, addr); err != nil {
 		return nil, err
 	}
@@ -352,6 +376,10 @@ func (c *Node) query(ctx context.Context, addr *net.UDPAddr, method string, args
 	for {
 		select {
 		case res := <-p.ch:
+			if attempts == 1 {
+				// A reply to a retransmitted request is an ambiguous sample.
+				c.rtt.sample(time.Since(sentAt))
+			}
 			if res.err != nil {
 				return nil, res.err
 			}
@@ -361,11 +389,17 @@ func (c *Node) query(ctx context.Context, addr *net.UDPAddr, method string, args
 			if !res.readOnly {
 				c.addResponder(addr, res.reply)
 			}
+			c.noteAddressVote(parseCompactAddr(res.seenAs))
 			return res.reply, nil
-		case <-ticker.C:
+		case <-timer.C:
+			if attempts >= maxAttempts {
+				return nil, context.DeadlineExceeded
+			}
+			attempts++
 			if _, err := c.conn.WriteToUDP(encoded, addr); err != nil {
 				return nil, err
 			}
+			timer.Reset(rto)
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -415,7 +449,7 @@ func (c *Node) maintain() {
 				lastRefresh = now
 			}
 			if now.Sub(lastPing) >= 5*time.Minute {
-				c.pingTable()
+				go c.pingTable()
 				lastPing = now
 			}
 			c.pruneRecentlyPinged(now)
@@ -436,19 +470,29 @@ func (c *Node) bootstrapSelf() {
 	}
 }
 
+// pingTable removes nodes that have been silent for staleTime and pings every
+// other node not heard from recently, like nostrline. A reply refreshes the
+// node's LastSeen through addResponder; a node that keeps failing becomes
+// stale and is removed by a later pass.
 func (c *Node) pingTable() {
-	id := c.nodeID()
-	peers := c.routing.closest(id, k)
-	for _, p := range peers {
-		if p.Addr == nil {
+	if removed := c.routing.removeStale(); removed > 0 {
+		c.log("dht: removed %d stale nodes from the routing table", removed)
+	}
+
+	sem := make(chan struct{}, maxConcurrentTablePings)
+	for _, p := range c.routing.all() {
+		if p.Addr == nil || time.Since(p.LastSeen) < minPingInterval {
 			continue
 		}
-		p := p
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), c.queryTimeout)
-			defer cancel()
-			_, _ = c.query(ctx, p.Addr, "ping", nil)
-		}()
+		select {
+		case sem <- struct{}{}:
+		case <-c.closeCh:
+			return
+		}
+		go func(addr *net.UDPAddr) {
+			defer func() { <-sem }()
+			_, _ = c.query(context.Background(), addr, "ping", nil)
+		}(p.Addr)
 	}
 }
 

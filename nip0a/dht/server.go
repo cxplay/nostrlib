@@ -148,11 +148,11 @@ func targetArg(args map[string]any) ([idSize]byte, bool) {
 }
 
 func (c *Node) respond(to *net.UDPAddr, t []byte, r map[string]any) {
-	out, err := encodeBencode(map[string]any{
+	out, err := encodeBencode(withRequesterIP(map[string]any{
 		"t": t,
 		"y": []byte("r"),
 		"r": r,
-	})
+	}, to))
 	if err != nil {
 		return
 	}
@@ -160,7 +160,7 @@ func (c *Node) respond(to *net.UDPAddr, t []byte, r map[string]any) {
 }
 
 func (c *Node) respondError(to *net.UDPAddr, t []byte, code int64, description string) {
-	out, err := encodeBencode(errorResponse(t, code, description))
+	out, err := encodeBencode(withRequesterIP(errorResponse(t, code, description), to))
 	if err != nil {
 		return
 	}
@@ -204,8 +204,6 @@ func (c *Node) maybePingRequester(from *net.UDPAddr, msg *message) {
 
 	go func() {
 		defer func() { <-c.requesterPingSem }()
-		ctx, cancel := context.WithTimeout(context.Background(), c.queryTimeout)
-		defer cancel()
-		_, _ = c.query(ctx, from, "ping", nil)
+		_, _ = c.query(context.Background(), from, "ping", nil)
 	}()
 }

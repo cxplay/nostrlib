@@ -30,15 +30,18 @@ func TestSetPublicAddressRotatesID(t *testing.T) {
 
 func TestAddressVotes(t *testing.T) {
 	n := newTestNode(t, Config{Serve: true})
-	publicIP := net.IPv4(203, 0, 113, 10).To4()
+	public := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 40000}
 
-	n.noteAddressVote(publicIP)
-	n.noteAddressVote(publicIP)
-	n.noteAddressVote(net.IPv4(127, 0, 0, 1).To4()) // private, ignored
+	// Votes arrive in the 6-byte compact form used by nostrline.
+	vote := parseCompactAddr(compactAddr(public))
+	n.noteAddressVote(vote)
+	n.noteAddressVote(vote)
+	n.noteAddressVote(&net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 40001})
+	n.noteAddressVote(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}) // private, ignored
 
 	addr := n.bestAddressVote()
-	if addr == nil || !addr.IP.Equal(publicIP) {
-		t.Fatalf("best vote = %v", addr)
+	if addr == nil || addr.String() != public.String() {
+		t.Fatalf("best vote = %v, want %v (the port peers saw)", addr, public)
 	}
 	n.clearAddressVotes()
 	if addr := n.bestAddressVote(); addr != nil {
@@ -75,5 +78,41 @@ func TestNoteSelfPing(t *testing.T) {
 	n.noteSelfPing(&net.UDPAddr{IP: publicIP, Port: 1234})
 	if n.Firewalled() {
 		t.Fatal("self-ping did not clear the firewalled flag")
+	}
+}
+
+func TestResponsesCarryRequesterIP(t *testing.T) {
+	n := newTestNode(t, Config{Serve: true, Bootstrap: []string{}})
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var id [20]byte
+	for _, q := range []map[string]any{
+		{"t": []byte("aa"), "y": []byte("q"), "q": []byte("ping"), "a": map[string]any{"id": id[:]}},
+		{"t": []byte("bb"), "y": []byte("q"), "q": []byte("nope"), "a": map[string]any{"id": id[:]}},
+	} {
+		req, err := encodeBencode(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.WriteToUDP(req, n.Addr()); err != nil {
+			t.Fatal(err)
+		}
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 1500)
+		size, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := parseMessage(buf[:size])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := parseCompactAddr(msg.IP); got == nil || got.String() != conn.LocalAddr().String() {
+			t.Fatalf("%s reply (y=%s) ip = %v, want %v", q["q"], msg.Y, got, conn.LocalAddr())
+		}
 	}
 }

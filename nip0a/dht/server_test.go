@@ -14,6 +14,10 @@ import (
 func newTestNode(t *testing.T, cfg Config) *Node {
 	t.Helper()
 	cfg.BindIP = net.IPv4(127, 0, 0, 1)
+	if cfg.Bootstrap == nil {
+		// Unit tests must not depend on the public network.
+		cfg.Bootstrap = []string{}
+	}
 	if cfg.QueryTimeout <= 0 {
 		cfg.QueryTimeout = 300 * time.Millisecond
 	}

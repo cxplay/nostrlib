@@ -1,6 +1,9 @@
 package dht
 
-import "fmt"
+import (
+	"fmt"
+	"net"
+)
 
 type message struct {
 	T        []byte
@@ -52,4 +55,13 @@ func errorResponse(t []byte, code int64, description string) map[string]any {
 		"y": []byte("e"),
 		"e": []any{code, description},
 	}
+}
+
+// withRequesterIP adds the BEP42 "ip" field, telling the requester which
+// address its request came from so it can learn its public address.
+func withRequesterIP(msg map[string]any, to *net.UDPAddr) map[string]any {
+	if ip := compactAddr(to); ip != nil {
+		msg["ip"] = ip
+	}
+	return msg
 }

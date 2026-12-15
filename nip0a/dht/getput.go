@@ -26,6 +26,9 @@ func (c *Node) GetMutableAfter(ctx context.Context, key [32]byte, salt []byte, a
 	if err != nil {
 		return nil, err
 	}
+	// A get is usually followed by a put to the same target (read, modify,
+	// publish), which can then reuse these tokens instead of looking up again.
+	c.lookups.put(target, selectPutCandidates(filterResponders(res.responders)))
 	if res.item == nil {
 		return nil, ErrNotFound
 	}
@@ -158,9 +161,7 @@ func (c *Node) putToCandidates(ctx context.Context, item *MutableItem, cas *int6
 			if cas, ok := args["cas"]; ok {
 				qargs["cas"] = cas
 			}
-			qctx, cancel := context.WithTimeout(ctx, c.queryTimeout)
-			defer cancel()
-			_, err := c.query(qctx, p.Addr, "put", qargs)
+			_, err := c.query(ctx, p.Addr, "put", qargs)
 			results <- putOutcome{peer: p, err: err}
 		}()
 	}

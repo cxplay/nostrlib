@@ -13,17 +13,22 @@ const (
 	k = 20
 	// alpha is the number of concurrent queries in one lookup round.
 	alpha = 20
-	// maxLookupRounds bounds a single iterative lookup.
-	maxLookupRounds = 16
+	// maxLookupQueries bounds the number of requests of one iterative lookup.
+	maxLookupQueries = 16 * alpha
 	// maxMessageSize bounds a KRPC datagram. A BEP44 response may contain a
 	// 1000-byte value plus 20 compact nodes.
 	maxMessageSize = 4096
 	// maxCandidates bounds the candidate set of one iterative lookup.
 	maxCandidates = 2048
 
-	// staleTime is how long a node can be unseen before a full bucket may
-	// evict it.
+	// staleTime is how long a node can be unseen before it is removed from
+	// the routing table (or evicted early by a full bucket).
 	staleTime = 15 * time.Minute
+	// minPingInterval is how recently a node must have been seen to skip the
+	// periodic routing table ping.
+	minPingInterval = 10 * time.Second
+	// maxConcurrentTablePings bounds the pings sent by one maintenance pass.
+	maxConcurrentTablePings = 32
 )
 
 // Peer is a node in the routing table.
@@ -235,6 +240,30 @@ func (t *routingTable) hasAddr(addr *net.UDPAddr) bool {
 		}
 	}
 	return false
+}
+
+// removeStale drops every node that has not responded for staleTime, so dead
+// nodes are neither queried nor handed to other peers in find_node replies.
+func (t *routingTable) removeStale() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	removed := 0
+	for _, b := range t.buckets {
+		if b == nil {
+			continue
+		}
+		kept := b.peers[:0]
+		for _, p := range b.peers {
+			if p.isStale() {
+				removed++
+				continue
+			}
+			kept = append(kept, p)
+		}
+		clear(b.peers[len(kept):])
+		b.peers = kept
+	}
+	return removed
 }
 
 func (t *routingTable) remove(id [idSize]byte) {

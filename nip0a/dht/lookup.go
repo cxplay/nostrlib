@@ -65,7 +65,21 @@ func (c *Node) lookup(ctx context.Context, target [idSize]byte, method string, s
 	queriedAny := false
 	responded := false
 
-	for round := 0; round < maxLookupRounds; round++ {
+	type queryOutcome struct {
+		peer  Peer
+		reply map[string]any
+		err   error
+	}
+	// Buffered for every query this lookup can send, so stragglers never block
+	// after we return.
+	results := make(chan queryOutcome, maxLookupQueries)
+	inflight := 0
+	sent := 0
+
+	// launch keeps up to alpha queries in flight to the closest k live
+	// candidates that have not been queried yet. Unlike lock-step rounds, a
+	// slow or dead node only delays its own slot, not the whole lookup.
+	launch := func() {
 		all := make([]Peer, 0, len(byAddr))
 		for _, p := range byAddr {
 			all = append(all, *p)
@@ -74,47 +88,24 @@ func (c *Node) lookup(ctx context.Context, target [idSize]byte, method string, s
 			return peerLess(all[i], all[j], target)
 		})
 
-		// Ignore nodes that already timed out and only consider the closest k
-		// live candidates, like Kademlia's k-closest termination condition.
-		pool := make([]Peer, 0, k)
+		live := 0
 		for _, p := range all {
+			if inflight >= alpha || sent >= maxLookupQueries || live >= k {
+				return
+			}
 			key := p.Addr.String()
 			if failed[key] {
 				continue
 			}
-			pool = append(pool, p)
-			if len(pool) >= k {
-				break
-			}
-		}
-
-		batch := make([]Peer, 0, alpha)
-		for _, p := range pool {
-			key := p.Addr.String()
+			live++
 			if queried[key] {
 				continue
 			}
-			batch = append(batch, p)
-			if len(batch) >= alpha {
-				break
-			}
-		}
-		if len(batch) == 0 {
-			break
-		}
-		queriedAny = true
-
-		type queryOutcome struct {
-			peer  Peer
-			reply map[string]any
-			err   error
-		}
-		results := make(chan queryOutcome, len(batch))
-		for _, p := range batch {
-			queried[p.Addr.String()] = true
+			queried[key] = true
+			queriedAny = true
+			inflight++
+			sent++
 			go func(p Peer) {
-				qctx, cancel := context.WithTimeout(ctx, c.queryTimeout)
-				defer cancel()
 				args := map[string]any{"target": target[:]}
 				if method == "get" {
 					args["want"] = []any{[]byte("n4")}
@@ -122,66 +113,67 @@ func (c *Node) lookup(ctx context.Context, target [idSize]byte, method string, s
 						args["seq"] = *seq
 					}
 				}
-				reply, err := c.query(qctx, p.Addr, method, args)
+				reply, err := c.query(ctx, p.Addr, method, args)
 				results <- queryOutcome{peer: p, reply: reply, err: err}
 			}(p)
 		}
+	}
 
-		for range batch {
-			var out queryOutcome
-			select {
-			case <-ctx.Done():
-				return lookupResult{}, ctx.Err()
-			case out = <-results:
+	for launch(); inflight > 0; launch() {
+		var out queryOutcome
+		select {
+		case <-ctx.Done():
+			if best != nil {
+				// Return what we have; a resolver prefers a value to an error.
+				return lookupResult{item: best}, nil
 			}
-			if out.err != nil {
-				failed[out.peer.Addr.String()] = true
-				lastErr = out.err
+			return lookupResult{}, ctx.Err()
+		case out = <-results:
+		}
+		inflight--
+		if out.err != nil {
+			failed[out.peer.Addr.String()] = true
+			lastErr = out.err
+			continue
+		}
+		responded = true
+
+		if id := asBytes(out.reply["id"]); len(id) == idSize {
+			copy(out.peer.ID[:], id)
+			out.peer.Known = true
+		}
+		if token := asBytes(out.reply["token"]); len(token) > 0 {
+			out.peer.Token = append([]byte(nil), token...)
+			out.peer.TokenAt = time.Now()
+		}
+		out.peer.LastSeen = time.Now()
+		add(out.peer)
+
+		if len(out.peer.Token) > 0 {
+			respondersByAddr[out.peer.Addr.String()] = out.peer.clone()
+		}
+
+		for _, n := range parseCompactNodes(asBytes(out.reply["nodes"])) {
+			// An Internet node must not be able to point a lookup at a
+			// private or local network.
+			if !isNonPublicIP(out.peer.Addr.IP) && isNonPublicIP(n.Addr.IP) {
 				continue
 			}
-			responded = true
+			add(n)
+		}
 
-			if id := asBytes(out.reply["id"]); len(id) == idSize {
-				copy(out.peer.ID[:], id)
-				out.peer.Known = true
-			}
-			if token := asBytes(out.reply["token"]); len(token) > 0 {
-				out.peer.Token = append([]byte(nil), token...)
-				out.peer.TokenAt = time.Now()
-			}
-			out.peer.LastSeen = time.Now()
-			add(out.peer)
-
-			if ip := asBytes(out.reply["ip"]); len(ip) == 4 || len(ip) == 16 {
-				c.noteAddressVote(ip)
-			}
-
-			if len(out.peer.Token) > 0 {
-				respondersByAddr[out.peer.Addr.String()] = out.peer.clone()
-			}
-
-			for _, n := range parseCompactNodes(asBytes(out.reply["nodes"])) {
-				// An Internet node must not be able to point a lookup at a
-				// private or local network.
-				if !isNonPublicIP(out.peer.Addr.IP) && isNonPublicIP(n.Addr.IP) {
-					continue
-				}
-				add(n)
-			}
-
-			if method != "get" {
-				continue
-			}
-			item := mutableFromReply(out.reply, target, salt)
-			if item == nil {
-				continue
-			}
-			if seq != nil && item.Seq <= *seq {
-				continue
-			}
-			if best == nil || itemMoreRecent(item, best) {
-				best = item
-			}
+		if method != "get" {
+			continue
+		}
+		item := mutableFromReply(out.reply, target, salt)
+		if item == nil {
+			continue
+		}
+		if seq != nil && item.Seq <= *seq {
+			continue
+		}
+		if best == nil || itemMoreRecent(item, best) {
+			best = item
 		}
 	}
 

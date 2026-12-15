@@ -235,9 +235,12 @@ func (s *Server) resolveDHT(ctx context.Context, pubkey nostr.PubKey, floor *nip
 		return nil, -1, errDHTUnavailable
 	}
 
+	// Ask for anything at least as recent as the floor, not strictly newer:
+	// when the floor is an expired cache entry, the DHT returning that same
+	// packet is what confirms it is still current.
 	after := int64(-1)
 	if floor != nil && floor.Timestamp() > 0 {
-		after = int64(floor.Timestamp())
+		after = int64(floor.Timestamp()) - 1
 	}
 	item, err := s.node.GetMutableAfter(ctx, pubkey, nil, after)
 	if err != nil {
@@ -249,6 +252,10 @@ func (s *Server) resolveDHT(ctx context.Context, pubkey nostr.PubKey, floor *nip
 
 	packet, err := nipakrr.FromMutableItem(item)
 	if err != nil {
+		if floor != nil && item.Seq >= 0 && uint64(item.Seq) <= floor.Timestamp() {
+			// Not newer than the packet we already have, so it does not matter.
+			return nil, -1, nil
+		}
 		// A newer mutable item exists, but it is not a valid pakrr packet. Tell
 		// clients so they do not keep retrying as if the key were unknown.
 		return nil, item.Seq, nil

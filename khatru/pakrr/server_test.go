@@ -326,3 +326,39 @@ func TestGatewayInvalidSignedPacketSeq(t *testing.T) {
 		t.Fatalf("%s = %q, want 42", nipakrr.InvalidSignedPacketSeqHeader, got)
 	}
 }
+
+func TestGatewayRefreshesExpiredCache(t *testing.T) {
+	gw, server, _ := newTestGateway(t)
+	sk := nostr.MustSecretKeyFromHex("0000000000000000000000000000000000000000000000000000000000000029")
+	packet := testPacket(t, sk, 30_000_000)
+
+	res := putPacket(t, server.URL, packet)
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT status = %d", res.StatusCode)
+	}
+
+	// Age the cached copy past its TTL. The DHT still has the same packet, so
+	// a CacheFirst GET must find it again instead of reporting not found.
+	expired := &nipakrr.CachedPacket{Packet: packet, LastSeen: time.Now().Add(-time.Hour)}
+	if err := gw.cache.Put(context.Background(), expired); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := http.Get(server.URL + "/" + nip19.EncodeNpub(packet.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", res.StatusCode)
+	}
+	body, _ := io.ReadAll(res.Body)
+	if !bytes.Equal(body, packet.RelayPayload()) {
+		t.Fatal("GET body was not the relay payload")
+	}
+	cached, err := gw.cache.Get(context.Background(), packet.PublicKey)
+	if err != nil || cached == nil || time.Since(cached.LastSeen) > time.Minute {
+		t.Fatal("cache entry was not refreshed")
+	}
+}

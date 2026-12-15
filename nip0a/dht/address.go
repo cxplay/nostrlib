@@ -2,6 +2,7 @@ package dht
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 )
 
@@ -23,15 +24,42 @@ func (c *Node) Firewalled() bool {
 	return c.firewalled
 }
 
-// noteAddressVote records an address suggested by a peer's BEP42 "ip" field.
-// Suggestions are only used by serving nodes that have not yet verified their
-// public address.
-func (c *Node) noteAddressVote(raw []byte) {
+// compactAddr encodes an IPv4 address and port as the 6-byte BEP5/BEP42
+// compact form. It returns nil for anything else.
+func compactAddr(addr *net.UDPAddr) []byte {
+	if addr == nil || addr.Port <= 0 || addr.Port > 65535 {
+		return nil
+	}
+	ip := addr.IP.To4()
+	if ip == nil {
+		return nil
+	}
+	out := make([]byte, 6)
+	copy(out, ip)
+	binary.BigEndian.PutUint16(out[4:], uint16(addr.Port))
+	return out
+}
+
+func parseCompactAddr(b []byte) *net.UDPAddr {
+	if len(b) != 6 {
+		return nil
+	}
+	port := int(binary.BigEndian.Uint16(b[4:]))
+	if port == 0 {
+		return nil
+	}
+	return &net.UDPAddr{IP: net.IPv4(b[0], b[1], b[2], b[3]), Port: port}
+}
+
+// noteAddressVote records the address a responder saw our request come from,
+// as reported in the top-level BEP42 "ip" field of its reply. Suggestions are
+// only used by serving nodes that have not yet verified their public address.
+func (c *Node) noteAddressVote(addr *net.UDPAddr) {
 	if !c.serve {
 		return
 	}
-	ip := net.IP(raw).To4()
-	if ip == nil || isNonPublicIP(ip) {
+	key := compactAddr(addr)
+	if key == nil || isNonPublicIP(addr.IP) {
 		return
 	}
 
@@ -41,37 +69,34 @@ func (c *Node) noteAddressVote(raw []byte) {
 		return
 	}
 	if len(c.addressVotes) >= 64 {
-		c.addressVotes = make(map[[4]byte]int, 64)
+		c.addressVotes = make(map[[6]byte]int, 64)
 	}
-	var key [4]byte
-	copy(key[:], ip)
-	c.addressVotes[key]++
+	c.addressVotes[[6]byte(key)]++
 }
 
 func (c *Node) bestAddressVote() *net.UDPAddr {
 	c.addrMu.Lock()
 	defer c.addrMu.Unlock()
-	var best [4]byte
+	var best [6]byte
 	max := 0
-	for ip, count := range c.addressVotes {
+	for addr, count := range c.addressVotes {
 		if count > max {
 			max = count
-			best = ip
+			best = addr
 		}
 	}
 	if max == 0 {
 		return nil
 	}
-	return &net.UDPAddr{
-		IP:   net.IPv4(best[0], best[1], best[2], best[3]),
-		Port: c.Addr().Port,
-	}
+	// The port is the one peers saw, which differs from our local port
+	// behind a NAT.
+	return parseCompactAddr(best[:])
 }
 
 func (c *Node) clearAddressVotes() {
 	c.addrMu.Lock()
 	defer c.addrMu.Unlock()
-	c.addressVotes = make(map[[4]byte]int, 8)
+	c.addressVotes = make(map[[6]byte]int, 8)
 }
 
 // maybeVerifyPublicAddress self-pings the most popular address suggested by
@@ -87,9 +112,7 @@ func (c *Node) maybeVerifyPublicAddress() {
 	}
 	c.clearAddressVotes()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*c.queryTimeout)
-	defer cancel()
-	if _, err := c.query(ctx, addr, "ping", nil); err != nil {
+	if _, err := c.query(context.Background(), addr, "ping", nil); err != nil {
 		c.log("dht: self-ping to %s failed: %v", addr, err)
 		return
 	}

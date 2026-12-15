@@ -102,3 +102,53 @@ func TestRoutingEvictsStaleNode(t *testing.T) {
 		t.Fatalf("routing table size = %d, want %d", got, k)
 	}
 }
+
+func TestPingTableRefreshesLiveAndRemovesStale(t *testing.T) {
+	n := newTestNode(t, Config{Bootstrap: []string{}})
+	live := newTestNode(t, Config{Serve: true, Bootstrap: []string{}})
+
+	// A port with nothing listening on it stands in for a dead node.
+	deadConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadConn.LocalAddr().(*net.UDPAddr)
+	deadConn.Close()
+
+	minuteAgo := time.Now().Add(-time.Minute)
+	n.routing.add(Peer{ID: live.ID(), Addr: live.Addr(), Known: true, LastSeen: minuteAgo})
+	n.routing.add(Peer{ID: [20]byte{1}, Addr: deadAddr, Known: true, LastSeen: minuteAgo})
+	n.routing.add(Peer{ID: [20]byte{2}, Addr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 9},
+		Known: true, LastSeen: time.Now().Add(-staleTime - time.Minute)})
+	if got := n.RoutingLen(); got != 3 {
+		t.Fatalf("routing table size = %d, want 3", got)
+	}
+
+	n.pingTable()
+	if got := n.RoutingLen(); got != 2 {
+		t.Fatalf("routing table size after pass = %d, want 2 (stale node removed)", got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var liveSeen, deadSeen time.Time
+		for _, p := range n.routing.all() {
+			switch p.ID {
+			case live.ID():
+				liveSeen = p.LastSeen
+			case [20]byte{1}:
+				deadSeen = p.LastSeen
+			}
+		}
+		if liveSeen.After(minuteAgo) {
+			if deadSeen.After(minuteAgo) {
+				t.Fatal("an unresponsive node was refreshed")
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ping did not refresh the live node")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
