@@ -1,9 +1,11 @@
 package mmm
 
 import (
+	"encoding/binary"
 	"fmt"
 	"iter"
 	"runtime"
+	"slices"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/internal"
@@ -57,12 +59,17 @@ func (il *IndexingLayer) ReplaceEvent(evt nostr.Event) (deleted []nostr.Event, e
 	}()
 	iltxn.RawRead = true
 
-	// check if we already have this id
-	_, existsErr := mmmtxn.Get(il.mmmm.indexId, evt.ID[0:8])
+	// check if we already have this id on this layer
+	// (if it's only on other layers we proceed and storeOn will just add a reference to this layer)
+	val, existsErr := mmmtxn.Get(il.mmmm.indexId, evt.ID[0:8])
 	if existsErr == nil {
-		return nil, nil
-	}
-	if !lmdb.IsNotFound(existsErr) {
+		currentLayer := binary.BigEndian.AppendUint16(nil, il.id)
+		for i := 12; i < len(val); i += 2 {
+			if slices.Equal(val[i:i+2], currentLayer) {
+				return nil, nil
+			}
+		}
+	} else if !lmdb.IsNotFound(existsErr) {
 		return nil, fmt.Errorf("error checking existence: %w", existsErr)
 	}
 
