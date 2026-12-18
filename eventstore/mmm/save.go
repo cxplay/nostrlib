@@ -111,9 +111,22 @@ func (b *MultiMmapManager) storeOn(
 		}
 
 		// find a suitable place for this to be stored in (search only large free ranges)
-		appendToMmap := true
+		// we pick the smallest free range that fits (best-fit) so big free ranges are kept for big events
+		best := -1
 		for f, fr := range b.freeRangesLarge {
-			if fr.size >= pos.size {
+			if fr.size >= pos.size && (best == -1 || fr.size < b.freeRangesLarge[best].size) {
+				best = f
+				if fr.size == pos.size {
+					break
+				}
+			}
+		}
+
+		appendToMmap := true
+		if best != -1 {
+			f := best
+			fr := b.freeRangesLarge[f]
+			{
 				// found a place that can fit this event
 				appendToMmap = false
 				pos.start = fr.start
@@ -147,8 +160,6 @@ func (b *MultiMmapManager) storeOn(
 					idx := b.freeRangesAll.find(fr.start)
 					b.freeRangesAll[idx] = newFreeRange
 				}
-
-				break
 			}
 		}
 
