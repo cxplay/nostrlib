@@ -82,7 +82,7 @@ func (il *IndexingLayer) ReplaceEvent(evt nostr.Event) (deleted []nostr.Event, e
 		return nil, fmt.Errorf("failed to query past events with %s: %w", filter, qerr)
 	}
 
-	var acquiredFreeRangeFromDelete *position
+	var acquiredFreeRangesFromDelete []position
 	shouldStore := true
 	for previous := range results {
 		if nostr.IsOlder(previous, evt) {
@@ -93,7 +93,7 @@ func (il *IndexingLayer) ReplaceEvent(evt nostr.Event) (deleted []nostr.Event, e
 				if err := mmmtxn.Del(il.mmmm.indexId, previous.ID[0:8], nil); err != nil {
 					return nil, err
 				}
-				acquiredFreeRangeFromDelete = &pos
+				acquiredFreeRangesFromDelete = append(acquiredFreeRangesFromDelete, pos)
 			}
 			deleted = append(deleted, previous)
 		} else {
@@ -119,10 +119,10 @@ func (il *IndexingLayer) ReplaceEvent(evt nostr.Event) (deleted []nostr.Event, e
 	}
 	iltxn = nil
 
-	// finally merge in the new free range (in this order it makes more sense, the worst that can
-	// happen is that we lose this free range but we'll have it again on the next startup)
-	if acquiredFreeRangeFromDelete != nil {
-		il.mmmm.mergeNewFreeRange(*acquiredFreeRangeFromDelete)
+	// finally merge in the new free ranges (in this order it makes more sense, the worst that can
+	// happen is that we lose these free ranges but we'll have them again on the next startup)
+	for _, pos := range acquiredFreeRangesFromDelete {
+		il.mmmm.mergeNewFreeRange(pos)
 	}
 
 	return deleted, nil
