@@ -18,6 +18,79 @@ import (
 
 const zeroRef = "0000000000000000000000000000000000000000"
 
+// getRepositoryAnnouncement returns the latest repository announcement by the
+// repository owner (the URL npub).
+func (gs *GraspServer) getRepositoryAnnouncement(
+	ctx context.Context,
+	owner nostr.PubKey,
+	repoName string,
+) (nip34.Repository, error) {
+	var announcement nip34.Repository
+	found := false
+	for evt := range gs.Relay.QueryStored(ctx, nostr.Filter{
+		Kinds:   []nostr.Kind{nostr.KindRepositoryAnnouncement},
+		Authors: []nostr.PubKey{owner},
+		Tags:    nostr.TagMap{"d": []string{repoName}},
+	}) {
+		if evt.PubKey != owner {
+			continue
+		}
+		repo := nip34.ParseRepository(evt)
+		if !found || repo.CreatedAt > announcement.CreatedAt ||
+			(repo.CreatedAt == announcement.CreatedAt && bytes.Compare(repo.Event.ID[:], announcement.Event.ID[:]) < 0) {
+			announcement = repo
+			found = true
+		}
+	}
+	if !found || announcement.Event.ID == nostr.ZeroID {
+		return nip34.Repository{}, fmt.Errorf("no announcement found for repository '%s'", repoName)
+	}
+	return announcement, nil
+}
+
+// getRepositoryMaintainers returns the owner plus the maintainers listed in the
+// repository announcement.
+func getRepositoryMaintainers(owner nostr.PubKey, announcement nip34.Repository) []nostr.PubKey {
+	maintainers := make([]nostr.PubKey, 0, 1+len(announcement.Maintainers))
+	maintainers = append(maintainers, owner)
+	for _, maintainer := range announcement.Maintainers {
+		if !slices.Contains(maintainers, maintainer) {
+			maintainers = append(maintainers, maintainer)
+		}
+	}
+	return maintainers
+}
+
+// getLatestRepositoryState returns the newest repository state event authored
+// by the owner or one of the repository maintainers.
+func (gs *GraspServer) getLatestRepositoryState(
+	ctx context.Context,
+	repoName string,
+	maintainers []nostr.PubKey,
+) (nip34.RepositoryState, error) {
+	var state nip34.RepositoryState
+	found := false
+	for evt := range gs.Relay.QueryStored(ctx, nostr.Filter{
+		Kinds:   []nostr.Kind{nostr.KindRepositoryState},
+		Authors: maintainers,
+		Tags:    nostr.TagMap{"d": []string{repoName}},
+	}) {
+		if !slices.Contains(maintainers, evt.PubKey) {
+			continue
+		}
+		candidate := nip34.ParseRepositoryState(evt)
+		if !found || candidate.CreatedAt > state.CreatedAt ||
+			(candidate.CreatedAt == state.CreatedAt && bytes.Compare(candidate.Event.ID[:], state.Event.ID[:]) < 0) {
+			state = candidate
+			found = true
+		}
+	}
+	if !found || state.Event.ID == nostr.ZeroID {
+		return nip34.RepositoryState{}, fmt.Errorf("no state found for repository '%s'", repoName)
+	}
+	return state, nil
+}
+
 // validatePush checks if a push is authorized via NIP-34 repository state events
 func (gs *GraspServer) validatePush(
 	ctx context.Context,
@@ -30,37 +103,18 @@ func (gs *GraspServer) validatePush(
 		return errors.New("relay has no QueryStored function")
 	}
 
-	// check state
+	// the URL pubkey identifies the repository owner; the signed state event
+	// may be authored by the owner or any maintainer listed in the announcement.
+	announcement, err := gs.getRepositoryAnnouncement(ctx, pubkey, repoName)
+	if err != nil {
+		return err
+	}
+	maintainers := getRepositoryMaintainers(pubkey, announcement)
+
 	var state nip34.RepositoryState
-	for evt := range gs.Relay.QueryStored(ctx, nostr.Filter{
-		Kinds:   []nostr.Kind{nostr.KindRepositoryState},
-		Authors: []nostr.PubKey{pubkey},
-		Tags:    nostr.TagMap{"d": []string{repoName}},
-		Limit:   1,
-	}) {
-		state = nip34.ParseRepositoryState(evt)
-	}
-	if state.Event.ID == nostr.ZeroID {
-		return fmt.Errorf("no state found for repository '%s'", repoName)
-	}
-
-	// get repository announcement to check maintainers
-	var announcement nip34.Repository
-	for evt := range gs.Relay.QueryStored(ctx, nostr.Filter{
-		Kinds:   []nostr.Kind{nostr.KindRepositoryAnnouncement},
-		Authors: []nostr.PubKey{pubkey},
-		Tags:    nostr.TagMap{"d": []string{repoName}},
-		Limit:   1,
-	}) {
-		announcement = nip34.ParseRepository(evt)
-	}
-	if announcement.Event.ID == nostr.ZeroID {
-		return fmt.Errorf("no announcement found for repository '%s'", repoName)
-	}
-
-	// ensure pusher is authorized (owner or maintainer)
-	if pubkey != announcement.PubKey && !slices.Contains(announcement.Maintainers, pubkey) {
-		return fmt.Errorf("pusher '%s' is not authorized for repository '%s'", pubkey, repoName)
+	state, err = gs.getLatestRepositoryState(ctx, repoName, maintainers)
+	if err != nil {
+		return err
 	}
 
 	// parse pktline to extract and validate all push refs
@@ -69,19 +123,21 @@ func (gs *GraspServer) validatePush(
 		if err := pkt.Err(); err != nil {
 			return fmt.Errorf("invalid pkt: %v", err)
 		}
-		line := string(pkt.Bytes())
-		if len(line) < 40 {
+		// strip the NUL-separated capability list that follows the first ref
+		line, _, _ := bytes.Cut(pkt.Bytes(), []byte{0})
+		spl := strings.SplitN(string(line), " ", 3)
+		if len(spl) != 3 {
+			// non-command pkt-lines (shallow/deepen/etc)
 			continue
 		}
+		from, to, ref := spl[0], spl[1], spl[2]
+		if ref == "" {
+			return fmt.Errorf("push rejected: empty ref name")
+		}
 
-		spl := strings.Split(line, " ")
-		from := spl[0]
-		to := spl[1]
-		ref := strings.TrimRight(spl[2], "\x00")
-
-		// handle refs/nostr/<event-id> pushes
-		if strings.HasPrefix(ref, "refs/nostr/") {
-			// query for the event
+		switch {
+		case strings.HasPrefix(ref, "refs/nostr/"):
+			// handle refs/nostr/<event-id> pushes
 			eventId := ref[11:]
 			id, err := nostr.IDFromHex(eventId)
 			if err != nil {
@@ -108,35 +164,41 @@ func (gs *GraspServer) validatePush(
 			if !foundEvent {
 				return fmt.Errorf("push rejected: event %s not found", eventId)
 			}
-			continue
-		}
 
-		// validate branch pushes
-		if strings.HasPrefix(ref, "refs/heads/") {
+		case strings.HasPrefix(ref, "refs/heads/"):
+			// validate branch pushes
 			branchName := ref[11:]
+			if branchName == "" {
+				return fmt.Errorf("push rejected: invalid branch ref %s", ref)
+			}
 			// pushing a branch
 			if commitId, exists := state.Branches[branchName]; exists && to == commitId {
 				continue
 			}
 			// deleting a branch
-			if _, exists := state.Branches[branchName]; to == zeroRef && !exists {
+			if _, exists := state.Branches[branchName]; !exists && to == zeroRef {
 				continue
 			}
 			return fmt.Errorf("push unauthorized: ref %s %s->%s does not match state", ref, from, to)
-		}
 
-		// validate tag pushes
-		if strings.HasPrefix(ref, "refs/tags/") {
+		case strings.HasPrefix(ref, "refs/tags/"):
+			// validate tag pushes
 			tagName := ref[10:]
+			if tagName == "" {
+				return fmt.Errorf("push rejected: invalid tag ref %s", ref)
+			}
 			// pushing a tag
 			if commitId, exists := state.Tags[tagName]; exists && to == commitId {
 				continue
 			}
 			// deleting a tag
-			if _, exists := state.Tags[tagName]; to == zeroRef && !exists {
+			if _, exists := state.Tags[tagName]; !exists && to == zeroRef {
 				continue
 			}
 			return fmt.Errorf("push unauthorized: ref %s %s->%s does not match state", ref, from, to)
+
+		default:
+			return fmt.Errorf("push rejected: ref %s is not in an allowed namespace", ref)
 		}
 	}
 

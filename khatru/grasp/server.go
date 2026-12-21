@@ -19,6 +19,10 @@ type GraspServer struct {
 
 	OnWrite func(context.Context, nostr.PubKey, string) (reject bool, reason string)
 	OnRead  func(context.Context, nostr.PubKey, string) (reject bool, reason string)
+
+	// MaxReceivePackBodySize limits the size in bytes of a git-receive-pack
+	// request body that will be buffered. Zero uses the default (256 MiB).
+	MaxReceivePackBodySize int64
 }
 
 // New creates a new GraspServer and registers its handlers on the relay's router

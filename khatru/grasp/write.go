@@ -3,6 +3,7 @@ package grasp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,8 +14,16 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"fiatjaf.com/nostr/nip34"
 )
+
+const defaultMaxReceivePackBodySize = 256 << 20 // 256 MiB
+
+func (gs *GraspServer) maxReceivePackBodySize() int64 {
+	if gs.MaxReceivePackBodySize > 0 {
+		return gs.MaxReceivePackBodySize
+	}
+	return defaultMaxReceivePackBodySize
+}
 
 func (gs *GraspServer) handleGitReceivePack(
 	w http.ResponseWriter,
@@ -23,8 +32,20 @@ func (gs *GraspServer) handleGitReceivePack(
 	repoName string,
 ) {
 	// for receive-pack (push), validate authorization via NIP-34 events
+	r.Body = http.MaxBytesReader(w, r.Body, gs.maxReceivePackBodySize())
 	body := &bytes.Buffer{}
-	io.Copy(body, r.Body)
+	if _, err := io.Copy(body, r.Body); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		w.Header().Set("content-type", "text/plain; charset=UTF-8")
+		if errors.As(err, &maxBytesErr) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			fmt.Fprintf(w, "push body exceeds maximum size of %d bytes\n", maxBytesErr.Limit)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, "failed to read push body: %v\n", err)
+		return
+	}
 
 	if err := gs.validatePush(r.Context(), pubkey, repoName, body.Bytes()); err != nil {
 		w.Header().Set("content-type", "text/plain; charset=UTF-8")
@@ -165,20 +186,16 @@ func (gs *GraspServer) updateHEAD(ctx context.Context, pubkey nostr.PubKey, repo
 		return fmt.Errorf("no QueryStored function")
 	}
 
-	// query for the latest state event
-	var latestState *nip34.RepositoryState
-	for evt := range gs.Relay.QueryStored(ctx, nostr.Filter{
-		Kinds:   []nostr.Kind{nostr.KindRepositoryState},
-		Authors: []nostr.PubKey{pubkey},
-		Tags:    nostr.TagMap{"d": []string{repoName}},
-		Limit:   1,
-	}) {
-		state := nip34.ParseRepositoryState(evt)
-		latestState = &state
-		break
+	announcement, err := gs.getRepositoryAnnouncement(ctx, pubkey, repoName)
+	if err != nil {
+		// no announcement means there is no state to apply
+		return nil
 	}
+	maintainers := getRepositoryMaintainers(pubkey, announcement)
 
-	if latestState == nil || latestState.HEAD == "" {
+	// query for the latest state event from the owner or a maintainer
+	latestState, err := gs.getLatestRepositoryState(ctx, repoName, maintainers)
+	if err != nil || latestState.HEAD == "" {
 		// no state or no HEAD specified
 		return nil
 	}
@@ -209,22 +226,18 @@ func (gs *GraspServer) cleanupMergedPatches(ctx context.Context, pubkey nostr.Pu
 		return
 	}
 
-	// get current state to know which branches exist
-	var state *nip34.RepositoryState
-	for evt := range gs.Relay.QueryStored(ctx, nostr.Filter{
-		Kinds:   []nostr.Kind{nostr.KindRepositoryState},
-		Authors: []nostr.PubKey{pubkey},
-		Tags:    nostr.TagMap{"d": []string{repoName}},
-		Limit:   1,
-	}) {
-		parsed := nip34.ParseRepositoryState(evt)
-		state = &parsed
-		break
-	}
-
-	if state == nil {
+	announcement, err := gs.getRepositoryAnnouncement(ctx, pubkey, repoName)
+	if err != nil {
 		return
 	}
+	maintainers := getRepositoryMaintainers(pubkey, announcement)
+
+	// get current state to know which branches exist
+	latestState, err := gs.getLatestRepositoryState(ctx, repoName, maintainers)
+	if err != nil {
+		return
+	}
+	state := &latestState
 
 	// list all refs/nostr/* refs
 	cmd := exec.Command("git", "for-each-ref", "--format=%(refname)", "refs/nostr")
