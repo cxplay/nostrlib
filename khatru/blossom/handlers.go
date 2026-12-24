@@ -22,6 +22,9 @@ import (
 // it is enough to cover all the signatures magic knows (the furthest is .iso, at 0x8001).
 const mirrorSniffLen = 33 * 1024
 
+// maxReportSize is how much we'll read of a /report body, which is just a single event.
+const maxReportSize = 1 << 20 // 1 MiB
+
 const defaultMaxUploadSize = 256 << 20 // 256 MiB
 
 func (bs BlossomServer) maxUploadSize() int64 {
@@ -422,9 +425,12 @@ func (bs BlossomServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (bs BlossomServer) handleReport(w http.ResponseWriter, r *http.Request) {
-	var body []byte
-	_, err := r.Body.Read(body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxReportSize))
 	if err != nil {
+		if _, tooLarge := err.(*http.MaxBytesError); tooLarge {
+			blossomError(w, "report too large", 413)
+			return
+		}
 		blossomError(w, "can't read request body", 400)
 		return
 	}
@@ -435,7 +441,7 @@ func (bs BlossomServer) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !evt.VerifySignature() {
+	if !evt.CheckID() || !evt.VerifySignature() {
 		blossomError(w, "invalid report event is provided", 400)
 		return
 	}
