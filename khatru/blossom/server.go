@@ -15,6 +15,10 @@ type BlossomServer struct {
 	ServiceURL string
 	Store      BlobIndex
 
+	// MaxUploadSize limits the size in bytes of blobs accepted on /upload and /mirror.
+	// it is enforced before RejectUpload is called. if zero, a default of 256 MiB is used.
+	MaxUploadSize int64
+
 	StoreBlob     func(ctx context.Context, sha256 string, ext string, body []byte) error
 	LoadBlob      func(ctx context.Context, sha256 string, ext string) (io.ReadSeeker, *url.URL, error)
 	DeleteBlob    func(ctx context.Context, sha256 string, ext string) error

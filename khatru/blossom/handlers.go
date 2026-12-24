@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,6 +17,19 @@ import (
 	"fiatjaf.com/nostr/nipb7/blossom"
 	"github.com/liamg/magic"
 )
+
+// mirrorSniffLen is how much of a mirrored blob we read before calling RejectUpload.
+// it is enough to cover all the signatures magic knows (the furthest is .iso, at 0x8001).
+const mirrorSniffLen = 33 * 1024
+
+const defaultMaxUploadSize = 256 << 20 // 256 MiB
+
+func (bs BlossomServer) maxUploadSize() int64 {
+	if bs.MaxUploadSize > 0 {
+		return bs.MaxUploadSize
+	}
+	return defaultMaxUploadSize
+}
 
 type mirrorRequest struct {
 	URL string `json:"url"`
@@ -41,6 +55,10 @@ func (bs BlossomServer) handleUploadCheck(w http.ResponseWriter, r *http.Request
 
 	// get the file size from the incoming header
 	size, _ := strconv.Atoi(r.Header.Get("X-Content-Length"))
+	if int64(size) > bs.maxUploadSize() {
+		blossomError(w, "file too large", 413)
+		return
+	}
 
 	if bs.RejectUpload != nil {
 		reject, reason, code := bs.RejectUpload(r.Context(), auth, size, ext)
@@ -70,6 +88,10 @@ func (bs BlossomServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	size, _ := strconv.Atoi(r.Header.Get("Content-Length"))
 	if size <= 0 {
 		blossomError(w, "missing \"Content-Length\" header", 400)
+		return
+	}
+	if int64(size) > bs.maxUploadSize() {
+		blossomError(w, "file too large", 413)
 		return
 	}
 
@@ -105,26 +127,20 @@ func (bs BlossomServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// if it passes then we have to read the entire thing into memory so we can compute the sha256
-	// we will only read as much as specified in the Content-Length header
-	b := make([]byte, size)
-	copy(b, head)
-	if len(head) < size {
-		n, err := io.ReadFull(r.Body, b[len(head):])
-		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				blossomError(w, fmt.Sprintf("got a %d bytes but Content-Length said %d", len(head)+n, size), 400)
-			} else {
-				blossomError(w, "failed to read upload body: "+err.Error(), 400)
-			}
-			return
-		}
-	}
-	var extra [1]byte
-	if n, err := r.Body.Read(extra[:]); n > 0 {
-		blossomError(w, "file is bigger than was specified in Content-Length", 400)
-		return
-	} else if err != nil && err != io.EOF {
+	// the buffer grows as data arrives: Content-Length is just a claim, so we never allocate based on it.
+	// we read up to one byte more than what was specified so we can tell if the file is bigger than that
+	rest, err := io.ReadAll(io.LimitReader(r.Body, int64(size-len(head))+1))
+	if err != nil && err != io.ErrUnexpectedEOF {
 		blossomError(w, "failed to read upload body: "+err.Error(), 400)
+		return
+	}
+	b := append(head, rest...)
+	if len(b) < size {
+		blossomError(w, fmt.Sprintf("got %d bytes but Content-Length said %d", len(b), size), 400)
+		return
+	}
+	if len(b) > size {
+		blossomError(w, "file is bigger than was specified in Content-Length", 400)
 		return
 	}
 
@@ -465,32 +481,44 @@ func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// download the blob, refusing to reach local/internal network destinations
-	resp, err := mirrorHTTPClient.Get(req.URL)
+	mreq, err := http.NewRequestWithContext(r.Context(), "GET", req.URL, nil)
+	if err != nil {
+		blossomError(w, "invalid url: "+err.Error(), 400)
+		return
+	}
+	// prevent transparent decompression, which would hide the Content-Length from us
+	mreq.Header.Set("Accept-Encoding", "identity")
+	resp, err := mirrorHTTPClient.Do(mreq)
 	if err != nil {
 		blossomError(w, "failed to download from url: "+err.Error(), 503)
 		return
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		blossomError(w, "failed to read response body: "+err.Error(), 503)
+
+	// as with uploads, we need to know the size beforehand so RejectUpload can judge it.
+	// net/http never gives us more than this many bytes and errors if there are fewer.
+	if resp.ContentLength < 0 {
+		blossomError(w, "source url didn't provide a \"Content-Length\"", 400)
 		return
 	}
+	if resp.ContentLength > min(bs.maxUploadSize(), math.MaxInt) {
+		blossomError(w, "file too large", 413)
+		return
+	}
+	size := int(resp.ContentLength)
 
-	// calculate sha256
-	hash := sha256.Sum256(body)
-	hhash := nostr.HexEncodeToString(hash[:])
-
-	// verify hash against x tag
-	if auth.Tags.FindWithValue("x", hhash) == nil {
-		blossomError(w, "blob hash does not match any \"x\" tag in authorization event", 403)
+	// read just the first bytes so we can find out the filetype.
+	// the rest must not be read before RejectUpload has run.
+	head := make([]byte, min(mirrorSniffLen, size))
+	if _, err := io.ReadFull(resp.Body, head); err != nil {
+		blossomError(w, "failed to read response body: "+err.Error(), 503)
 		return
 	}
 
 	// determine content type and extension the same way we do for uploads:
 	// sniff the body first, then fall back to the declared content type
 	var ext string
-	if ft, _ := magic.Lookup(body); ft != nil {
+	if ft, _ := magic.Lookup(head); ft != nil {
 		ext = "." + ft.Extension
 	} else if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		ext = blossom.GetExtension(contentType)
@@ -504,11 +532,29 @@ func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
 
 	// run reject hook if defined
 	if bs.RejectUpload != nil {
-		reject, reason, code := bs.RejectUpload(r.Context(), auth, len(body), ext)
+		reject, reason, code := bs.RejectUpload(r.Context(), auth, size, ext)
 		if reject {
 			blossomError(w, reason, code)
 			return
 		}
+	}
+
+	// it passed, so now we can read the rest
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil {
+		blossomError(w, "failed to read response body: "+err.Error(), 503)
+		return
+	}
+	body := append(head, rest...)
+
+	// calculate sha256
+	hash := sha256.Sum256(body)
+	hhash := nostr.HexEncodeToString(hash[:])
+
+	// verify hash against x tag
+	if auth.Tags.FindWithValue("x", hhash) == nil {
+		blossomError(w, "blob hash does not match any \"x\" tag in authorization event", 403)
+		return
 	}
 
 	// keep track of the blob descriptor
