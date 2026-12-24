@@ -305,18 +305,19 @@ func (rl *Relay) GetListeningFilters() []nostr.Filter {
 }
 
 // addListener may be called multiple times for each id and ws -- in which case each filter will
-// be added as an independent listener
+// be added as an independent listener.
+// it returns false if the client is already gone, in which case the caller still owns cancel.
 func (rl *Relay) addListener(
 	ws *WebSocket,
 	id string,
 	filter nostr.Filter,
 	cancel context.CancelCauseFunc,
-) {
+) bool {
 	select {
 	case <-rl.clientsMutex.C():
 		defer rl.clientsMutex.Unlock()
 	case <-ws.Context.Done():
-		return
+		return false
 	}
 
 	if specs, ok := rl.clients[ws]; ok /* this will always be true unless client has disconnected very rapidly */ {
@@ -334,7 +335,11 @@ func (rl *Relay) addListener(
 		if rl.OnListenerAdded != nil {
 			rl.OnListenerAdded(ws, ssid, id, filter)
 		}
+
+		return true
 	}
+
+	return false
 }
 
 // remove a specific subscription id from listeners for a given ws client
