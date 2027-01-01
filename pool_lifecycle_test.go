@@ -124,6 +124,35 @@ func TestPoolMaxConcurrentDialsLimitsSimultaneousHandshakes(t *testing.T) {
 	}
 }
 
+func TestPoolSuccessClearsExpiredPenaltyBoxEntry(t *testing.T) {
+	mock := newAdmissionMockRelay(t, nil, nil)
+	pool := NewPool()
+	defer pool.Close("test cleanup")
+	pool.StartPenaltyBox()
+	defer pool.StopPenaltyBox()
+
+	normalized := NormalizeURL(mock.url)
+	pool.penaltyBox.Store(normalized, [2]float64{3, 67.5})
+	if remaining := pool.RelayPenaltyRemaining(mock.url); remaining <= 0 || remaining > 68*time.Second || remaining < 67*time.Second {
+		t.Fatalf("RelayPenaltyRemaining = %s, want ~67.5s", remaining)
+	}
+	// Mark the penalty as expired so the next EnsureRelayContext attempts a dial.
+	pool.penaltyBox.Store(normalized, [2]float64{3, 0})
+	pool.Relays.Store(normalized, nil)
+	if remaining := pool.RelayPenaltyRemaining(mock.url); remaining != 0 {
+		t.Fatalf("expired RelayPenaltyRemaining = %s, want 0", remaining)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := pool.EnsureRelayContext(ctx, mock.url); err != nil {
+		t.Fatalf("EnsureRelayContext: %v", err)
+	}
+	if value, ok := pool.penaltyBox.Load(normalized); ok {
+		t.Fatalf("successful connect left penalty box entry: %+v", value)
+	}
+}
+
 func TestPoolEvictIdleEnforcesMaxConnectionsOldestFirst(t *testing.T) {
 	pool := NewPool()
 	defer pool.Close("test cleanup")

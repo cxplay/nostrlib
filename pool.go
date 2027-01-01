@@ -20,6 +20,10 @@ const (
 	seenAlreadyDropTick = time.Minute
 )
 
+// ErrRelayInPenaltyBox is returned by EnsureRelayContext when the pool is still
+// barring dial attempts to the relay after recent connection failures.
+var ErrRelayInPenaltyBox = errors.New("in penalty box")
+
 // Pool manages connections to multiple relays, ensures they are reopened when necessary and not duplicated.
 type Pool struct {
 	Relays  *xsync.MapOf[string, *Relay]
@@ -235,7 +239,7 @@ func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, e
 		if pool.penaltyBox != nil {
 			v, _ := pool.penaltyBox.Load(nm)
 			if v[1] > 0 {
-				return nil, fmt.Errorf("in penalty box, %fs remaining", v[1])
+				return nil, fmt.Errorf("%w, %fs remaining", ErrRelayInPenaltyBox, v[1])
 			}
 		}
 	} else if ok && relay.IsConnected() {
@@ -271,6 +275,9 @@ func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, e
 	}
 
 	pool.Relays.Store(nm, relay)
+	if pool.penaltyBox != nil {
+		pool.penaltyBox.Delete(nm)
+	}
 	go func(r *Relay, relayURL string) {
 		<-r.Context().Done()
 		if current, ok := pool.Relays.Load(relayURL); ok && current == r {
@@ -278,6 +285,19 @@ func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, e
 		}
 	}(relay, nm)
 	return relay, nil
+}
+
+// RelayPenaltyRemaining reports how long the relay is barred from dialing by
+// the penalty box. A zero duration means the relay is not penalized.
+func (pool *Pool) RelayPenaltyRemaining(url string) time.Duration {
+	if pool == nil || pool.penaltyBox == nil {
+		return 0
+	}
+	value, ok := pool.penaltyBox.Load(NormalizeURL(url))
+	if !ok || value[1] <= 0 {
+		return 0
+	}
+	return time.Duration(value[1] * float64(time.Second))
 }
 
 // RelayCount returns the number of live relay connections currently held by
