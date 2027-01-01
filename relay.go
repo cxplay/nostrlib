@@ -57,6 +57,7 @@ type Relay struct {
 	conn       *ws.Conn
 	writeQueue chan writeRequest
 	closed     *atomic.Bool
+	lastUsed   atomic.Int64
 
 	Subscriptions *xsync.MapOf[int64, *Subscription]
 
@@ -180,6 +181,31 @@ func (r *Relay) String() string {
 // It will be closed when the relay is disconnected.
 func (r *Relay) Context() context.Context { return r.connectionContext }
 
+func (r *Relay) touch() {
+	r.lastUsed.Store(time.Now().UnixNano())
+}
+
+// LastUsed returns the last time this relay connection sent or received a
+// message, or the time it connected if no message has been exchanged yet.
+func (r *Relay) LastUsed() time.Time {
+	ns := r.lastUsed.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// ActiveSubscriptions returns the number of currently registered subscriptions
+// on this relay, including subscriptions waiting for their REQ to be written.
+func (r *Relay) ActiveSubscriptions() int {
+	count := 0
+	r.Subscriptions.Range(func(_ int64, _ *Subscription) bool {
+		count++
+		return true
+	})
+	return count
+}
+
 // IsConnected returns true if the connection to this relay seems to be active.
 func (r *Relay) IsConnected() bool {
 	if r.closed.Load() {
@@ -231,6 +257,7 @@ func (r *Relay) ConnectWithClient(ctx context.Context, client *http.Client) erro
 		return fmt.Errorf("error opening websocket to '%s': %w", r.URL, err)
 	}
 
+	r.touch()
 	return nil
 }
 
@@ -359,6 +386,7 @@ func (r *Relay) closeConnection(code ws.StatusCode, reason string) {
 }
 
 func (r *Relay) handleMessage(message string) {
+	r.touch()
 	// if this is an "EVENT" we will have this preparser logic that should speed things up a little
 	// as we skip handling duplicate events
 	subid := extractSubID(message)
@@ -467,6 +495,7 @@ func (r *Relay) Write(msg []byte) {
 	select {
 	case <-r.connectionContext.Done():
 	case r.writeQueue <- writeRequest{msg: msg, answer: nil}:
+		r.touch()
 	}
 }
 
@@ -482,6 +511,7 @@ func (r *Relay) WriteWithError(msg []byte) error {
 	case <-r.connectionContext.Done():
 		return fmt.Errorf("failed to write to %s: %w", r.URL, context.Cause(r.connectionContext))
 	case r.writeQueue <- writeRequest{msg: msg, answer: ch}:
+		r.touch()
 	}
 
 	select {

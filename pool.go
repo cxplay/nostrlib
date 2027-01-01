@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,12 +46,19 @@ type Pool struct {
 	// RelayOptions are any options that should be passed to Relays instantiated by this pool
 	RelayOptions RelayOptions
 
+	// MaxConcurrentDials limits simultaneous websocket dial attempts across all
+	// relays (0 means unlimited). Set this before the pool starts dialing.
+	MaxConcurrentDials int
+
 	// custom things not often used
 	penaltyBox       *xsync.MapOf[string, [2]float64]
 	penaltyBoxCancel context.CancelFunc
 
 	relayLocksMu sync.Mutex
 	relayLocks   map[string]*relayLockEntry
+
+	dialSemMu sync.Mutex
+	dialSem   chan struct{}
 }
 
 type relayLockEntry struct {
@@ -95,6 +103,28 @@ func (pool *Pool) releaseRelayLockRef(nm string, entry *relayLockEntry) {
 		delete(pool.relayLocks, nm)
 	}
 	pool.relayLocksMu.Unlock()
+}
+
+func (pool *Pool) acquireDialSlot(ctx context.Context) (func(), error) {
+	pool.dialSemMu.Lock()
+	if pool.dialSem == nil && pool.MaxConcurrentDials > 0 {
+		pool.dialSem = make(chan struct{}, pool.MaxConcurrentDials)
+	}
+	sem := pool.dialSem
+	pool.dialSemMu.Unlock()
+	if sem == nil {
+		return func() {}, nil
+	}
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return nil, err
+		}
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // DirectedFilter combines a Filter with a specific relay URL.
@@ -213,6 +243,12 @@ func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, e
 		return relay, nil
 	}
 
+	dialRelease, err := pool.acquireDialSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer dialRelease()
+
 	relay = NewRelay(pool.Context, url, pool.RelayOptions)
 	connectCtx, cancelConnect := context.WithTimeoutCause(ctx, 7*time.Second, errors.New("connection took too long"))
 	stopPoolWatch := context.AfterFunc(pool.Context, cancelConnect)
@@ -242,6 +278,99 @@ func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, e
 		}
 	}(relay, nm)
 	return relay, nil
+}
+
+// RelayCount returns the number of live relay connections currently held by
+// the pool.
+func (pool *Pool) RelayCount() int {
+	if pool == nil || pool.Relays == nil {
+		return 0
+	}
+	count := 0
+	pool.Relays.Range(func(_ string, relay *Relay) bool {
+		if relay != nil {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+// EvictIdle closes idle relay connections and removes them from the pool.
+//
+// A connection is skipped if it still has active subscriptions, if keep returns
+// true for its normalized URL, or if it is not idle enough for idleTTL. When
+// maxConnections is positive, the oldest eligible idle connections are evicted
+// until the pool count reaches maxConnections. It returns the number of closed
+// connections.
+func (pool *Pool) EvictIdle(
+	now time.Time,
+	idleTTL time.Duration,
+	keep func(url string) bool,
+	maxConnections int,
+) int {
+	if pool == nil || pool.Relays == nil {
+		return 0
+	}
+	type candidate struct {
+		url      string
+		relay    *Relay
+		lastUsed time.Time
+	}
+	var candidates []candidate
+	current := 0
+	pool.Relays.Range(func(url string, relay *Relay) bool {
+		if relay == nil {
+			return true
+		}
+		current++
+		if relay.ActiveSubscriptions() > 0 {
+			return true
+		}
+		if keep != nil && keep(url) {
+			return true
+		}
+		candidates = append(candidates, candidate{
+			url:      url,
+			relay:    relay,
+			lastUsed: relay.LastUsed(),
+		})
+		return true
+	})
+	if len(candidates) == 0 {
+		return 0
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if !candidates[i].lastUsed.Equal(candidates[j].lastUsed) {
+			return candidates[i].lastUsed.Before(candidates[j].lastUsed)
+		}
+		return candidates[i].url < candidates[j].url
+	})
+	evicted := 0
+	for _, candidate := range candidates {
+		evict := false
+		if idleTTL > 0 && now.Sub(candidate.lastUsed) >= idleTTL {
+			evict = true
+		}
+		if maxConnections > 0 && current-evicted > maxConnections {
+			evict = true
+		}
+		if !evict {
+			continue
+		}
+		currentRelay, ok := pool.Relays.Load(candidate.url)
+		if !ok || currentRelay != candidate.relay {
+			continue
+		}
+		// Re-check after selecting; a subscription may have arrived meanwhile.
+		if candidate.relay.ActiveSubscriptions() > 0 {
+			continue
+		}
+		pool.Relays.Delete(candidate.url)
+		_ = candidate.relay.Close()
+		evicted++
+	}
+	return evicted
 }
 
 // PublishResult represents the result of publishing an event to a relay.
