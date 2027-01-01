@@ -72,6 +72,7 @@ type Relay struct {
 	authHandler                   func(context.Context, *Relay, *Event) error
 	noticeHandler                 func(*Relay, string) // NIP-01 NOTICEs
 	customHandler                 func(string)         // nonstandard unparseable messages
+	subscriptionAdmission         SubscriptionAdmissionFunc
 	okCallbacks                   map[ID]okcallback
 	okCallbacksMutex              sync.Mutex
 	subscriptionChannelCloseQueue chan *Subscription
@@ -95,6 +96,7 @@ func NewRelay(ctx context.Context, url string, opts RelayOptions) *Relay {
 		customHandler:                 opts.CustomHandler,
 		noticeHandler:                 opts.NoticeHandler,
 		authHandler:                   opts.AuthHandler,
+		subscriptionAdmission:         opts.SubscriptionAdmission,
 		closed:                        &atomic.Bool{},
 		AssumeValid:                   opts.AssumeValid,
 	}
@@ -137,9 +139,22 @@ func RelayConnect(ctx context.Context, url string, opts RelayOptions) (*Relay, e
 	return r, err
 }
 
+// SubscriptionAdmissionFunc coordinates outbound subscriptions per relay.
+//
+// It is called before a REQ or COUNT envelope is sent and may block until a
+// slot is available. The returned release function is called after the
+// subscription is closed and its CLOSE frame has been written. Returning an
+// error aborts the subscription without sending the envelope.
+type SubscriptionAdmissionFunc func(ctx context.Context, relayURL string) (release func(), err error)
+
 type RelayOptions struct {
 	// AuthHandler is fired when an AUTH message is received. It is given the AUTH event, unsigned, and expects you to sign it.
 	AuthHandler func(context.Context, *Relay, *Event) error
+
+	// SubscriptionAdmission, when set, gates every outgoing REQ/COUNT
+	// subscription on this relay, including subscriptions created internally by
+	// Pool methods.
+	SubscriptionAdmission SubscriptionAdmissionFunc
 
 	// NoticeHandler just takes notices and is expected to do something with them.
 	// When not given defaults to logging the notices.
@@ -223,9 +238,11 @@ func (r *Relay) newConnection(ctx context.Context, httpClient *http.Client) erro
 	debugLogf("{%s} connecting!\n", r.URL)
 
 	dialCtx := ctx
+	var cancelDial context.CancelFunc
 	if _, ok := dialCtx.Deadline(); !ok {
 		// if no timeout is set, force it to 7 seconds
-		dialCtx, _ = context.WithTimeoutCause(ctx, 7*time.Second, errors.New("connection took too long"))
+		dialCtx, cancelDial = context.WithTimeoutCause(ctx, 7*time.Second, errors.New("connection took too long"))
+		defer cancelDial()
 	}
 
 	dialOpts := &ws.DialOptions{
@@ -707,6 +724,11 @@ func (r *Relay) PrepareSubscription(ctx context.Context, filter Filter, opts Sub
 			}
 		}
 
+		// release any per-relay admission slot only after attempting CLOSE
+		if release := sub.closeAdmission(); release != nil {
+			release()
+		}
+
 		// remove subscription from our map
 		sub.Relay.Subscriptions.Delete(sub.counter)
 
@@ -724,19 +746,31 @@ func (r *Relay) PrepareSubscription(ctx context.Context, filter Filter, opts Sub
 
 // implement Querier interface
 func (r *Relay) QueryEvents(filter Filter) iter.Seq[Event] {
-	ctx, cancel := context.WithCancel(r.connectionContext)
+	return r.QueryEventsContext(r.connectionContext, filter)
+}
 
+// QueryEventsContext is like QueryEvents but stops when ctx is canceled in
+// addition to stopping when the relay connection closes or EOSE arrives.
+func (r *Relay) QueryEventsContext(ctx context.Context, filter Filter) iter.Seq[Event] {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return func(yield func(Event) bool) {
+		subCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
-		sub, err := r.Subscribe(ctx, filter, SubscriptionOptions{Label: "queryevents"})
+		sub, err := r.Subscribe(subCtx, filter, SubscriptionOptions{Label: "queryevents"})
 		if err != nil {
 			return
 		}
+		defer sub.Unsub()
 
 		for {
 			select {
-			case evt := <-sub.Events:
+			case evt, ok := <-sub.Events:
+				if !ok {
+					return
+				}
 				if !yield(evt) {
 					return
 				}
@@ -744,7 +778,9 @@ func (r *Relay) QueryEvents(filter Filter) iter.Seq[Event] {
 				return
 			case <-sub.ClosedReason:
 				return
-			case <-ctx.Done():
+			case <-subCtx.Done():
+				return
+			case <-r.connectionContext.Done():
 				return
 			}
 		}

@@ -39,6 +39,10 @@ type Subscription struct {
 	// Context will be .Done() when the subscription ends
 	Context context.Context
 
+	admissionMu      sync.Mutex
+	admissionRelease func()
+	admissionClosed  bool
+
 	// if it is not nil, checkDuplicate will be called for every event received
 	// if it returns true that event will not be processed further.
 	checkDuplicate func(id ID, relay string) bool
@@ -147,8 +151,58 @@ func (sub *Subscription) Sub(_ context.Context, filter Filter) {
 	sub.Fire()
 }
 
+func (sub *Subscription) setAdmissionRelease(release func()) bool {
+	sub.admissionMu.Lock()
+	defer sub.admissionMu.Unlock()
+	if sub.admissionClosed {
+		return false
+	}
+	sub.admissionRelease = release
+	return true
+}
+
+func (sub *Subscription) closeAdmission() func() {
+	sub.admissionMu.Lock()
+	defer sub.admissionMu.Unlock()
+	sub.admissionClosed = true
+	release := sub.admissionRelease
+	sub.admissionRelease = nil
+	return release
+}
+
 // Fire sends the "REQ" command to the relay.
 func (sub *Subscription) Fire() error {
+	if sub.Context != nil && sub.Context.Err() != nil {
+		err := context.Cause(sub.Context)
+		if err == nil {
+			err = sub.Context.Err()
+		}
+		sub.cancel(err)
+		return err
+	}
+
+	if admission := sub.Relay.subscriptionAdmission; admission != nil {
+		release, err := admission(sub.Context, sub.Relay.URL)
+		if err != nil {
+			wrapped := fmt.Errorf("subscription admission failed: %w", err)
+			sub.cancel(wrapped)
+			return wrapped
+		}
+		if !sub.setAdmissionRelease(release) {
+			if release != nil {
+				release()
+			}
+			err := context.Cause(sub.Context)
+			if err == nil {
+				err = sub.Context.Err()
+			}
+			if err == nil {
+				err = errors.New("subscription already closed")
+			}
+			return err
+		}
+	}
+
 	var reqb []byte
 	if sub.countResult == nil {
 		reqb, _ = ReqEnvelope{sub.id, []Filter{sub.Filter}}.MarshalJSON()

@@ -48,6 +48,53 @@ type Pool struct {
 	// custom things not often used
 	penaltyBox       *xsync.MapOf[string, [2]float64]
 	penaltyBoxCancel context.CancelFunc
+
+	relayLocksMu sync.Mutex
+	relayLocks   map[string]*relayLockEntry
+}
+
+type relayLockEntry struct {
+	gate chan struct{}
+	refs int
+}
+
+func (pool *Pool) acquireRelayLock(ctx context.Context, nm string) (func(), error) {
+	pool.relayLocksMu.Lock()
+	if pool.relayLocks == nil {
+		pool.relayLocks = make(map[string]*relayLockEntry)
+	}
+	entry := pool.relayLocks[nm]
+	if entry == nil {
+		entry = &relayLockEntry{gate: make(chan struct{}, 1)}
+		pool.relayLocks[nm] = entry
+	}
+	entry.refs++
+	pool.relayLocksMu.Unlock()
+
+	select {
+	case entry.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-entry.gate
+			pool.releaseRelayLockRef(nm, entry)
+			return nil, err
+		}
+		return func() {
+			<-entry.gate
+			pool.releaseRelayLockRef(nm, entry)
+		}, nil
+	case <-ctx.Done():
+		pool.releaseRelayLockRef(nm, entry)
+		return nil, ctx.Err()
+	}
+}
+
+func (pool *Pool) releaseRelayLockRef(nm string, entry *relayLockEntry) {
+	pool.relayLocksMu.Lock()
+	entry.refs--
+	if entry.refs <= 0 && pool.relayLocks[nm] == entry {
+		delete(pool.relayLocks, nm)
+	}
+	pool.relayLocksMu.Unlock()
 }
 
 // DirectedFilter combines a Filter with a specific relay URL.
@@ -136,8 +183,22 @@ func (pool *Pool) AddToPenaltyBox(url string, duration time.Duration) {
 // EnsureRelay ensures that a relay connection exists and is active.
 // If the relay is not connected, it attempts to connect.
 func (pool *Pool) EnsureRelay(url string) (*Relay, error) {
+	return pool.EnsureRelayContext(context.Background(), url)
+}
+
+// EnsureRelayContext is like EnsureRelay, but dialing and waiting for a
+// concurrent connection attempt are canceled when ctx is done. A canceled
+// caller context does not put the relay into the penalty box.
+func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	nm := NormalizeURL(url)
-	defer namedLock(nm)()
+	unlock, err := pool.acquireRelayLock(ctx, nm)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	relay, ok := pool.Relays.Load(nm)
 	if ok && relay == nil {
@@ -153,15 +214,22 @@ func (pool *Pool) EnsureRelay(url string) (*Relay, error) {
 	}
 
 	relay = NewRelay(pool.Context, url, pool.RelayOptions)
-	// try to connect
-	// we use this ctx here so when the pool dies everything dies
-	if err := relay.Connect(pool.Context); err != nil {
-		if pool.penaltyBox != nil {
-			// putting relay in penalty box
-			pool.penaltyBox.Compute(nm, func(v [2]float64, loaded bool) (newV [2]float64, delete bool) {
-				return [2]float64{v[0] + 1, math.Min(600.0, 30.0*math.Pow(1.5, v[0]+1))}, false
-			})
-			pool.Relays.Store(nm, nil) // this is important for penalty box detection on EnsureRelay
+	connectCtx, cancelConnect := context.WithTimeoutCause(ctx, 7*time.Second, errors.New("connection took too long"))
+	stopPoolWatch := context.AfterFunc(pool.Context, cancelConnect)
+	err = relay.Connect(connectCtx)
+	stopPoolWatch()
+	cancelConnect()
+	if err != nil {
+		_ = relay.Close()
+		// Caller cancellation or pool shutdown is not a relay failure.
+		if ctx.Err() == nil && pool.Context.Err() == nil {
+			if pool.penaltyBox != nil {
+				// putting relay in penalty box
+				pool.penaltyBox.Compute(nm, func(v [2]float64, loaded bool) (newV [2]float64, delete bool) {
+					return [2]float64{v[0] + 1, math.Min(600.0, 30.0*math.Pow(1.5, v[0]+1))}, false
+				})
+				pool.Relays.Store(nm, nil) // this is important for penalty box detection on EnsureRelay
+			}
 		}
 		return nil, fmt.Errorf("failed to connect: %w", err)
 	}
@@ -202,7 +270,7 @@ func (pool *Pool) PublishMany(ctx context.Context, urls []string, evt Event) cha
 			go func() {
 				defer wg.Done()
 
-				relay, err := pool.EnsureRelay(url)
+				relay, err := pool.EnsureRelayContext(ctx, url)
 				if err != nil {
 					ch <- PublishResult{err, url, nil}
 					return
@@ -376,7 +444,7 @@ func (pool *Pool) FetchManyReplaceable(
 				}
 			}
 
-			relay, err := pool.EnsureRelay(nm)
+			relay, err := pool.EnsureRelayContext(ctx, nm)
 			if err != nil {
 				debugLogf("[pool] error connecting to %s with %v: %s", nm, filter, err)
 				return
@@ -515,7 +583,7 @@ func (pool *Pool) subMany(
 					}
 				}
 
-				relay, err := pool.EnsureRelay(nm)
+				relay, err := pool.EnsureRelayContext(ctx, nm)
 				if err != nil {
 					// otherwise (if we were connected and got disconnected) keep trying to reconnect
 					debugLogf("[pool] connection to %s failed, will retry\n", nm)
@@ -613,7 +681,11 @@ func (pool *Pool) subMany(
 				// we will go back to the beginning of the loop and try to connect again and again
 				// until the context is canceled
 				debugLogf("[pool] retrying %s in %s\n", nm, interval)
-				time.Sleep(interval)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(interval):
+				}
 				interval = min(10*time.Minute, interval*17/10) // the next time we try we will wait longer
 			}
 		}(url, filter)
@@ -659,7 +731,7 @@ func (pool *Pool) subManyEose(
 				}
 			}
 
-			relay, err := pool.EnsureRelay(nm)
+			relay, err := pool.EnsureRelayContext(ctx, nm)
 			if err != nil {
 				debugLogf("[pool] error connecting to %s with %v: %s", nm, filter, err)
 				return
@@ -747,7 +819,7 @@ func (pool *Pool) CountMany(
 	for _, url := range urls {
 		go func(nm string) {
 			defer wg.Done()
-			relay, err := pool.EnsureRelay(url)
+			relay, err := pool.EnsureRelayContext(ctx, nm)
 			if err != nil {
 				return
 			}
