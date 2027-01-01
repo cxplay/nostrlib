@@ -72,7 +72,8 @@ type Relay struct {
 
 	authHandler                   func(context.Context, *Relay, *Event) error
 	noticeHandler                 func(*Relay, string) // NIP-01 NOTICEs
-	customHandler                 func(string)         // nonstandard unparseable messages
+	closedHandler                 func(*Relay, string, string)
+	customHandler                 func(string) // nonstandard unparseable messages
 	subscriptionAdmission         SubscriptionAdmissionFunc
 	okCallbacks                   map[ID]okcallback
 	okCallbacksMutex              sync.Mutex
@@ -96,6 +97,7 @@ func NewRelay(ctx context.Context, url string, opts RelayOptions) *Relay {
 		requestHeader:                 opts.RequestHeader,
 		customHandler:                 opts.CustomHandler,
 		noticeHandler:                 opts.NoticeHandler,
+		closedHandler:                 opts.ClosedHandler,
 		authHandler:                   opts.AuthHandler,
 		subscriptionAdmission:         opts.SubscriptionAdmission,
 		closed:                        &atomic.Bool{},
@@ -160,6 +162,10 @@ type RelayOptions struct {
 	// NoticeHandler just takes notices and is expected to do something with them.
 	// When not given defaults to logging the notices.
 	NoticeHandler func(relay *Relay, notice string)
+
+	// ClosedHandler, when set, is called when a CLOSED envelope is received
+	// from the relay, with the affected subscription ID and close reason.
+	ClosedHandler func(relay *Relay, subscriptionID string, reason string)
 
 	// CustomHandler, if given, must be a function that handles any relay message
 	// that couldn't be parsed as a standard envelope.
@@ -300,7 +306,9 @@ func (r *Relay) newConnection(ctx context.Context, httpClient *http.Client) erro
 	r.closed = &atomic.Bool{}
 
 	connCtx := r.connectionContext
+	// writer and ping loop: independent from message verification/dispatch
 	go func() {
+		defer ticker.Stop()
 		pingAttempt := 0
 
 		for {
@@ -344,6 +352,17 @@ func (r *Relay) newConnection(ctx context.Context, httpClient *http.Client) erro
 				if wr.answer != nil {
 					close(wr.answer)
 				}
+			}
+		}
+	}()
+
+	// message dispatcher: verification and subscriber handling must not block
+	// outbound writes or ping responses on this connection.
+	go func() {
+		for {
+			select {
+			case <-connCtx.Done():
+				return
 			case msg := <-readQueue:
 				debugLogf("{%s} received %v\n", r.URL, msg)
 				r.handleMessage(msg)
@@ -450,7 +469,7 @@ func (r *Relay) handleMessage(message string) {
 
 			// check signature, ignore invalid, except from trusted (AssumeValid) relays
 			if !r.AssumeValid {
-				if !env.Event.VerifySignature() {
+				if !verifyEventSignature(&env.Event) {
 					InfoLogger.Printf("{%s} bad signature on %s\n", r.URL, env.Event.ID)
 					return
 				}
@@ -472,6 +491,9 @@ func (r *Relay) handleMessage(message string) {
 			subscription.dispatchEose(hint)
 		}
 	case *ClosedEnvelope:
+		if r.closedHandler != nil {
+			r.closedHandler(r, env.SubscriptionID, env.Reason)
+		}
 		if subscription, ok := r.Subscriptions.Load(subIdToSerial(env.SubscriptionID)); ok {
 			subscription.handleClosed(env.Reason)
 		}
