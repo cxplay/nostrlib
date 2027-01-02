@@ -2,6 +2,7 @@ package nostr
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -150,6 +151,116 @@ func TestPoolSuccessClearsExpiredPenaltyBoxEntry(t *testing.T) {
 	}
 	if value, ok := pool.penaltyBox.Load(normalized); ok {
 		t.Fatalf("successful connect left penalty box entry: %+v", value)
+	}
+}
+
+func ensureTestRelay(t *testing.T, pool *Pool, url string) *Relay {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	relay, err := pool.EnsureRelayContext(ctx, url)
+	if err != nil {
+		t.Fatalf("EnsureRelayContext(%s): %v", url, err)
+	}
+	return relay
+}
+
+func TestPoolMaxConnectionsHardCapEvictsOldestIdleAndHonorsKeep(t *testing.T) {
+	pool := NewPool()
+	defer pool.Close("test cleanup")
+	pool.MaxConnections = 2
+
+	a := newAdmissionMockRelay(t, nil, nil)
+	b := newAdmissionMockRelay(t, nil, nil)
+	c := newAdmissionMockRelay(t, nil, nil)
+	d := newAdmissionMockRelay(t, nil, nil)
+	ensureTestRelay(t, pool, a.url)
+	time.Sleep(20 * time.Millisecond)
+	ensureTestRelay(t, pool, b.url)
+
+	// At capacity a third dial evicts the oldest idle connection (a).
+	ensureTestRelay(t, pool, c.url)
+	if pool.RelayCount() != 2 {
+		t.Fatalf("RelayCount = %d, want 2", pool.RelayCount())
+	}
+	if _, ok := pool.Relays.Load(NormalizeURL(a.url)); ok {
+		t.Fatal("oldest idle connection was not evicted at capacity")
+	}
+	if _, ok := pool.Relays.Load(NormalizeURL(c.url)); !ok {
+		t.Fatal("new connection missing after capacity eviction")
+	}
+	waitForAdmissionMock(t, a, "evicted connection closed", func(s admissionMockSnapshot) bool {
+		return s.ActiveConnections == 0
+	})
+
+	// Kept connections are skipped; the next-oldest idle connection is evicted.
+	pool.KeepConnection = func(url string) bool { return url == NormalizeURL(b.url) }
+	ensureTestRelay(t, pool, d.url)
+	if pool.RelayCount() != 2 {
+		t.Fatalf("RelayCount after kept eviction = %d, want 2", pool.RelayCount())
+	}
+	if _, ok := pool.Relays.Load(NormalizeURL(b.url)); !ok {
+		t.Fatal("kept connection was evicted")
+	}
+	if _, ok := pool.Relays.Load(NormalizeURL(c.url)); ok {
+		t.Fatal("idle connection should have been evicted instead of kept one")
+	}
+	if _, ok := pool.Relays.Load(NormalizeURL(d.url)); !ok {
+		t.Fatal("new connection missing after kept eviction")
+	}
+}
+
+func TestPoolMaxConnectionsRejectsWhenOnlyPinnedOrActiveRemain(t *testing.T) {
+	pool := NewPool()
+	defer pool.Close("test cleanup")
+	pool.MaxConnections = 1
+
+	a := newAdmissionMockRelay(t, nil, nil)
+	b := newAdmissionMockRelay(t, nil, nil)
+	relayA := ensureTestRelay(t, pool, a.url)
+	pool.KeepConnection = func(url string) bool { return url == NormalizeURL(a.url) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_, err := pool.EnsureRelayContext(ctx, b.url)
+	cancel()
+	if !errors.Is(err, ErrPoolMaxConnections) {
+		t.Fatalf("EnsureRelayContext error = %v, want ErrPoolMaxConnections", err)
+	}
+	if pool.RelayCount() != 1 {
+		t.Fatalf("RelayCount = %d, want 1", pool.RelayCount())
+	}
+
+	// An active subscription also protects a connection even without keep.
+	pool.KeepConnection = nil
+	subCtx, subCancel := context.WithCancel(context.Background())
+	defer subCancel()
+	sub, err := relayA.Subscribe(subCtx, Filter{Kinds: []Kind{KindTextNote}}, SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	waitForAdmissionMock(t, a, "active REQ", func(s admissionMockSnapshot) bool {
+		return s.ActiveREQ == 1
+	})
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	_, err = pool.EnsureRelayContext(ctx, b.url)
+	cancel()
+	if !errors.Is(err, ErrPoolMaxConnections) {
+		t.Fatalf("EnsureRelayContext with active connection error = %v, want ErrPoolMaxConnections", err)
+	}
+	if pool.RelayCount() != 1 {
+		t.Fatalf("RelayCount with active connection = %d, want 1", pool.RelayCount())
+	}
+
+	sub.Unsub()
+	waitForAdmissionMock(t, a, "active REQ closed", func(s admissionMockSnapshot) bool {
+		return s.ActiveREQ == 0 && s.ClosedREQ >= 1
+	})
+	ensureTestRelay(t, pool, b.url)
+	if pool.RelayCount() != 1 {
+		t.Fatalf("RelayCount after replacing idle connection = %d, want 1", pool.RelayCount())
+	}
+	if _, ok := pool.Relays.Load(NormalizeURL(b.url)); !ok {
+		t.Fatal("new connection missing after replacing idle connection")
 	}
 }
 

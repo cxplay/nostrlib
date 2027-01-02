@@ -24,6 +24,10 @@ const (
 // barring dial attempts to the relay after recent connection failures.
 var ErrRelayInPenaltyBox = errors.New("in penalty box")
 
+// ErrPoolMaxConnections is returned by EnsureRelayContext when the pool is at
+// its hard connection limit and no idle connection can be evicted.
+var ErrPoolMaxConnections = errors.New("relay pool connection limit reached")
+
 // Pool manages connections to multiple relays, ensures they are reopened when necessary and not duplicated.
 type Pool struct {
 	Relays  *xsync.MapOf[string, *Relay]
@@ -54,6 +58,14 @@ type Pool struct {
 	// relays (0 means unlimited). Set this before the pool starts dialing.
 	MaxConcurrentDials int
 
+	// MaxConnections is a hard limit on live relay connections (0 means
+	// unlimited). When a new connection is needed at capacity, the pool evicts
+	// the oldest idle connection that is not protected by KeepConnection.
+	MaxConnections int
+
+	// KeepConnection marks relay URLs that capacity eviction must not close.
+	KeepConnection func(url string) bool
+
 	// custom things not often used
 	penaltyBox       *xsync.MapOf[string, [2]float64]
 	penaltyBoxCancel context.CancelFunc
@@ -63,6 +75,9 @@ type Pool struct {
 
 	dialSemMu sync.Mutex
 	dialSem   chan struct{}
+
+	capacityMu          sync.Mutex
+	reservedConnections int
 }
 
 type relayLockEntry struct {
@@ -253,6 +268,18 @@ func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, e
 	}
 	defer dialRelease()
 
+	if err := pool.reserveConnectionSlot(nm); err != nil {
+		return nil, err
+	}
+	reservationReleased := false
+	releaseReservation := func() {
+		if !reservationReleased {
+			reservationReleased = true
+			pool.releaseConnectionSlot()
+		}
+	}
+	defer releaseReservation()
+
 	relay = NewRelay(pool.Context, url, pool.RelayOptions)
 	connectCtx, cancelConnect := context.WithTimeoutCause(ctx, 7*time.Second, errors.New("connection took too long"))
 	stopPoolWatch := context.AfterFunc(pool.Context, cancelConnect)
@@ -274,7 +301,8 @@ func (pool *Pool) EnsureRelayContext(ctx context.Context, url string) (*Relay, e
 		return nil, fmt.Errorf("failed to connect: %w", err)
 	}
 
-	pool.Relays.Store(nm, relay)
+	pool.commitConnectionSlot(nm, relay)
+	reservationReleased = true
 	if pool.penaltyBox != nil {
 		pool.penaltyBox.Delete(nm)
 	}
@@ -314,6 +342,84 @@ func (pool *Pool) RelayCount() int {
 		return true
 	})
 	return count
+}
+
+func (pool *Pool) evictOneIdleForCapacityLocked(exclude string) bool {
+	var bestURL string
+	var bestRelay *Relay
+	var bestUsed time.Time
+	pool.Relays.Range(func(url string, relay *Relay) bool {
+		if relay == nil || url == exclude {
+			return true
+		}
+		if relay.ActiveSubscriptions() > 0 {
+			return true
+		}
+		if pool.KeepConnection != nil && pool.KeepConnection(url) {
+			return true
+		}
+		used := relay.LastUsed()
+		if bestURL == "" || used.Before(bestUsed) || (used.Equal(bestUsed) && url < bestURL) {
+			bestURL = url
+			bestRelay = relay
+			bestUsed = used
+		}
+		return true
+	})
+	if bestURL == "" {
+		return false
+	}
+	if current, ok := pool.Relays.Load(bestURL); !ok || current != bestRelay {
+		return false
+	}
+	pool.Relays.Delete(bestURL)
+	_ = bestRelay.Close()
+	return true
+}
+
+func (pool *Pool) reserveConnectionSlot(target string) error {
+	pool.capacityMu.Lock()
+	defer pool.capacityMu.Unlock()
+	live := 0
+	pool.Relays.Range(func(url string, relay *Relay) bool {
+		// A stale disconnected entry for the same target will be replaced by
+		// this dial, so it does not occupy an additional slot.
+		if relay != nil && url != target {
+			live++
+		}
+		return true
+	})
+	for {
+		if pool.MaxConnections <= 0 {
+			pool.reservedConnections++
+			return nil
+		}
+		if live+pool.reservedConnections < pool.MaxConnections {
+			pool.reservedConnections++
+			return nil
+		}
+		if !pool.evictOneIdleForCapacityLocked(target) {
+			return fmt.Errorf("%w (max %d)", ErrPoolMaxConnections, pool.MaxConnections)
+		}
+		live--
+	}
+}
+
+func (pool *Pool) releaseConnectionSlot() {
+	pool.capacityMu.Lock()
+	if pool.reservedConnections > 0 {
+		pool.reservedConnections--
+	}
+	pool.capacityMu.Unlock()
+}
+
+func (pool *Pool) commitConnectionSlot(url string, relay *Relay) {
+	pool.capacityMu.Lock()
+	pool.Relays.Store(url, relay)
+	if pool.reservedConnections > 0 {
+		pool.reservedConnections--
+	}
+	pool.capacityMu.Unlock()
 }
 
 // EvictIdle closes idle relay connections and removes them from the pool.
